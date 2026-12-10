@@ -1,5 +1,7 @@
 # FABLE KEY
 
+한국어 · [English](README.en.md)
+
 **오즈시스템 IoT 시리즈 1 · 다가서면 열리는 현관**
 
 등록한 iPhone이나 Apple Watch가 현관에 가까워지면, ESP32-S3가 Bluetooth LE 신호를 확인하고 도어락의 열림 입력에 릴레이 펄스를 보냅니다. 바뀌는 BLE 주소는 등록된 IRK로 확인하고, 근접 판정에 쓸 신호 세기 기준은 설치 위치에서 학습합니다.
