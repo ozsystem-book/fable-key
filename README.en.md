@@ -8,7 +8,7 @@ FABLE KEY uses an ESP32-S3 to recognize a paired iPhone or Apple Watch nearby an
 
 ## Companion guide and source code
 
-[Download the official guide PDF (Korean)](https://oz-sys.co.kr/books/FABLE_KEY_%ED%95%B4%EC%84%A4%EC%84%9C.pdf). It covers Bluetooth address resolution, RSSI learning, relay control and installation. See **Appendix F** for Apple Watch pairing.
+[Download the English review edition (PDF)](https://oz-sys.co.kr/books/FABLE_KEY_English.pdf). It covers Bluetooth address resolution, RSSI learning, relay control and installation. See **Appendix F** for Apple Watch pairing.
 
 | Guide topic | Where to look in the firmware |
 | --- | --- |
