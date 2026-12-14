@@ -44,7 +44,7 @@
 // ※ A PROGMEM array must be declared as const char[] (not const char*)
 const char HTML_PAGE[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <!-- 
