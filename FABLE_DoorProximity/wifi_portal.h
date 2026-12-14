@@ -2,53 +2,55 @@
 /*
  * ════════════════════════════════════════════════════════════════
  *  FABLE Door Proximity
- *  wifi_portal.h — WiFi AP + Captive Portal 모듈
+ *  wifi_portal.h — Wi-Fi AP + captive portal module
  *
- *  Copyright (c) 2026 Woo Hyuk Joon (우혁준, 오즈시스템)
+ *  Copyright (c) 2026 Woo Hyuk Joon (OZSYSTEM)
  *  License: CC BY-NC 4.0
  * ════════════════════════════════════════════════════════════════
  *
- *  [이 모듈의 역할]
- *    BLE Passive Scan 이 동작 중인 상태에서 WiFi AP 를 상시 운영하고,
- *    Captive Portal 로 브라우저가 자동 팝업되게 하여 폰으로 기기 설정
- *    을 할 수 있게 합니다. DNS Hijacking + HTTP 80 포트 + 내부 웹 UI
- *    의 조합.
+ *  [Role of this module]
+ *    Keeps a Wi-Fi AP running at all times while the BLE passive scan
+ *    is active, and makes the browser pop up automatically through a
+ *    captive portal so the device can be configured from a phone.
+ *    A combination of DNS hijacking, HTTP on port 80 and a built-in web UI.
  *
- *  [설계 원칙]
- *    - 다른 모듈에 최소 침습 : .ino 에서 init/loop 호출 한 줄씩만 추가
- *    - WiFi 이벤트는 비동기 — loop 에서 HTTP/DNS 요청을 폴링
- *    - SSID 는 BLE 이름과 동일 CRC32 식별자를 공유 → "FABLE-XXXXXXXX"
+ *  [Design principles]
+ *    - Minimal intrusion into other modules: only one init and one loop
+ *      call added to the .ino
+ *    - Wi-Fi events are asynchronous — HTTP/DNS requests are polled in loop
+ *    - The SSID shares the BLE name's CRC32 identifier → "FABLE-XXXXXXXX"
  *
- *  [네트워크 스펙]
- *    - Mode      : WIFI_AP (Soft-AP, Station 모드 OFF)
- *    - SSID      : FABLE-<MAC CRC32 8자리>
- *    - Password  : 1234567890 (WPA2-PSK, 10자리 — NVS 에서 변경 가능)
- *    - IP        : 192.168.4.1 (ESP32 기본 AP IP)
- *    - DNS       : Captive Portal 용 DNS 서버 (모든 도메인 → 192.168.4.1)
+ *  [Network spec]
+ *    - Mode      : WIFI_AP (Soft-AP, Station mode OFF)
+ *    - SSID      : FABLE-<8-digit MAC CRC32>
+ *    - Password  : 1234567890 (WPA2-PSK, 10 digits — changeable, kept in NVS)
+ *    - IP        : 192.168.4.1 (ESP32 default AP IP)
+ *    - DNS       : DNS server for the captive portal (every domain → 192.168.4.1)
  *    - HTTP Port : 80
  *
- *  [Captive Portal 동작 원리]
- *    폰이 WiFi 에 연결하면 OS 가 자동으로 http://captive.apple.com /
- *    http://connectivitycheck.gstatic.com 같은 URL 에 접속하여 인터넷
- *    여부를 확인합니다. 이때 DNS 를 하이재킹하여 모든 응답을
- *    192.168.4.1 로 돌려보내면 폰이 "로그인 페이지" 로 인식하여 브라우저
- *    가 자동 팝업됩니다. iPhone 과 Android 모두 동일하게 동작.
+ *  [How the captive portal works]
+ *    When a phone joins the Wi-Fi network, the OS automatically requests
+ *    URLs such as http://captive.apple.com or
+ *    http://connectivitycheck.gstatic.com to check for internet access.
+ *    By hijacking DNS so that every answer points to 192.168.4.1, the phone
+ *    treats the network as having a "login page" and pops up a browser
+ *    automatically. iPhone and Android behave the same way.
  * ════════════════════════════════════════════════════════════════
  */
 #include <Arduino.h>
 
 // ═══════════════════════════════════════════════════════════
-//  공개 API
+//  Public API
 // ═══════════════════════════════════════════════════════════
 
-// WiFi AP + DNS + HTTP 서버 초기화. setup() 에서 한 번만 호출.
-// BLE 초기화보다 먼저 호출하는 것을 권장 (coex 스케줄러가 WiFi 를
-// 먼저 인지하고 BLE 듀티를 양보하도록).
+// Initialise the Wi-Fi AP, DNS and HTTP servers. Call once from setup().
+// Calling it before BLE initialisation is recommended (so the coex
+// scheduler sees Wi-Fi first and BLE yields its duty).
 void wifi_portal_init();
 
-// HTTP 요청 + DNS 요청 처리. loop() 에서 매 순회 호출.
-// 블로킹 없음 (내부적으로 handleClient() / processNextRequest() 폴링).
+// Handle HTTP and DNS requests. Call on every pass of loop().
+// Non-blocking (internally polls handleClient() / processNextRequest()).
 void wifi_portal_task();
 
-// 현재 접속된 클라이언트 수 (0 ~ 최대 4).
+// Number of currently connected clients (0 to a maximum of 4).
 uint8_t wifi_portal_client_count();

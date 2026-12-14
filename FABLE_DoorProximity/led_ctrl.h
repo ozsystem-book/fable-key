@@ -2,72 +2,73 @@
 /*
  * ════════════════════════════════════════════════════════════════
  *  FABLE Door Proximity
- *  led_ctrl.h — WS2812B RGB LED 상태 기반 제어 (비동기, 틱 기반)
+ *  led_ctrl.h — state-based WS2812B RGB LED control (asynchronous, tick-driven)
  *
- *  Copyright (c) 2026 Woo Hyuk Joon (우혁준, 오즈시스템)
+ *  Copyright (c) 2026 Woo Hyuk Joon (OZSYSTEM)
  *  License: CC BY-NC 4.0
  * ════════════════════════════════════════════════════════════════
  *
- *  [이 모듈의 위치]
- *    do_led 모듈이 "저수준 드라이버 — 색상/지속시간/점멸 명령을 큐로
- *    처리" 라면, 이 led_ctrl 모듈은 "고수준 상태 머신 — 시스템 상태를
- *    LED 패턴으로 매핑" 하는 역할입니다.
+ *  [Where this module sits]
+ *    If do_led is the "low-level driver — processes colour/duration/
+ *    blink commands", this led_ctrl module is the "high-level state
+ *    machine — maps system states to LED patterns".
  *
- *    실제 현재 프로젝트에서는 sys_state 가 FSM 이벤트를 받아 직접
- *    do_led_post() 를 호출하는 경로가 주로 쓰이고, led_ctrl 은 독립
- *    상태 머신 구조로 재사용 가능하도록 보존되어 있습니다. 독자의
- *    파생 프로젝트에서 이 모듈을 그대로 가져가 쓸 수 있습니다.
+ *    In the current project the path mainly used is sys_state receiving
+ *    FSM events and calling do_led_post() directly; led_ctrl is kept as
+ *    a reusable, self-contained state machine. Readers can take this
+ *    module as is into their own derived projects.
  *
- *  [설계 특징]
- *    1. delay() 를 절대 사용하지 않음 — 모든 점멸은 1초 Ticker 가 주도.
- *    2. R / G / B 채널 독립 상태 — "Green 상시 + Blue 점멸" 같은 복합
- *       패턴도 자연스럽게 구현.
- *    3. 최소 표시 시간 1초 보장 — 너무 짧은 깜빡임으로 사용자가 놓치는
- *       일이 없도록.
+ *  [Design features]
+ *    1. Never uses delay() — all blinking is driven by the 1-second Ticker.
+ *    2. Independent R / G / B channel states — compound patterns such as
+ *       "steady green + blinking blue" come naturally.
+ *    3. A minimum display time of 1 second — so the user never misses a
+ *       flash that is too short.
  *
- *  [LED 색상 언어 (사용자 관점)]
- *    Green  : 시스템 정상 / 근접 감지 (살아있다는 가장 기본의 신호)
- *    Blue   : 도어 오픈 / 페어링 모드 (동작 중인 순간)
- *    Cyan   : 쿨다운 중 (Green + Blue 가 동시 켜진 결과)
- *    Red    : 에러 / 공장 초기화 경고 (주의 환기)
+ *  [LED colour language (user's view)]
+ *    Green  : system normal / proximity detected (the most basic "alive" signal)
+ *    Blue   : door open / pairing mode (the moment something is happening)
+ *    Cyan   : cooldown (the result of green and blue lit together)
+ *    Red    : error / factory-reset warning (calls for attention)
  *
- *    색상-의미 매핑은 인터페이스 디자인의 중요한 계약입니다. 한 번
- *    정하면 함부로 바꾸지 않아야 사용자의 학습 비용이 버려지지 않습니다.
+ *    The colour-to-meaning mapping is an important contract of the
+ *    interface design. Once decided it should not be changed lightly,
+ *    or the user's learning is thrown away.
  * ════════════════════════════════════════════════════════════════
  */
 #include <Arduino.h>
 #include "config.h"
 
 
-// ── LED 상태 열거형 (시스템 상태 ↔ LED 패턴 매핑) ───────
+// ── LED state enum (system state ↔ LED pattern mapping) ───────
 //
-// 각 상태는 led_set_state() 에서 "채널별 steady / blink / infinite"
-// 조합으로 구체화됩니다.
+// Each state is made concrete in led_set_state() as a combination of
+// per-channel "steady / blink / infinite".
 typedef enum {
-    LED_SCAN_IDLE,       // Green 1초 점멸   — 스캔 중, 미감지
-    LED_NEAR_DETECTED,   // Green 상시 ON    — 등록된 iPhone 근접
-    LED_DOOR_OPEN,       // Blue 3회 점멸    — 도어 오픈 알림 (최소 3초)
-    LED_DOOR_LOCKED,     // Cyan 상시 ON     — 재동작 억제 (쿨다운) 중
-    LED_PAIRING,         // Blue 무한 점멸   — 페어링 모드 활성
-    LED_PAIRING_OK,      // Green 3회 점멸   — 페어링 완료, 재부팅 대기
-    LED_FACTORY_RESET,   // Red 5회 점멸     — 공장 초기화 경고
-    LED_ERROR,           // Red 상시 ON      — 치명적 에러
+    LED_SCAN_IDLE,       // green, 1 s blink   — scanning, nothing detected
+    LED_NEAR_DETECTED,   // green, steady on   — registered iPhone nearby
+    LED_DOOR_OPEN,       // blue, 3 blinks     — door-open notice (at least 3 s)
+    LED_DOOR_LOCKED,     // cyan, steady on    — re-trigger suppression (cooldown)
+    LED_PAIRING,         // blue, endless blink — pairing mode active
+    LED_PAIRING_OK,      // green, 3 blinks    — pairing done, waiting to reboot
+    LED_FACTORY_RESET,   // red, 5 blinks      — factory-reset warning
+    LED_ERROR,           // red, steady on     — fatal error
 } LedState;
 
 
-// ── 공개 API ─────────────────────────────────────────────
+// ── Public API ─────────────────────────────────────────────
 
-// 초기화. setup() 에서 한 번 호출. 모든 채널 OFF 로 세팅.
+// Initialise. Call once from setup(). Sets every channel off.
 void led_init();
 
-// 상태 변경. 전환 시 이전 패턴은 즉시 교체됩니다 (페이드 없음).
+// Change state. The previous pattern is replaced at once (no fade).
 void led_set_state(LedState state);
 
-// 1초 Ticker 에서 호출. 각 채널의 점멸/토글을 진행시킴.
-// 이 함수를 1초보다 자주 또는 드물게 호출하면 점멸 주기가 바뀝니다.
+// Called from the 1-second Ticker. Advances each channel's blink/toggle.
+// Calling it more or less often than once a second changes the blink period.
 void led_tick();
 
-// 동기(blocking) N회 점멸. delay() 사용.
-// 짧고 확실한 1회성 알림 (예: 부팅 완료 축하 표시) 에만 쓰세요.
-// 호출 후에는 이전 비동기 상태로 자동 복원됩니다.
+// Synchronous (blocking) N blinks. Uses delay().
+// Use only for short, certain one-off notices (e.g. a "boot complete" flourish).
+// The previous asynchronous state is restored automatically afterwards.
 void led_blink_n(uint8_t n, uint32_t color_rgb);

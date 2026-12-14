@@ -1,112 +1,113 @@
 /*
  * ════════════════════════════════════════════════════════════════
  *  FABLE Door Proximity
- *  door_ctrl.cpp — 릴레이 기반 도어락 제어 구현
+ *  door_ctrl.cpp — relay-based door-lock control (implementation)
  *
- *  Copyright (c) 2026 Woo Hyuk Joon (우혁준, 오즈시스템)
+ *  Copyright (c) 2026 Woo Hyuk Joon (OZSYSTEM)
  *  License: CC BY-NC 4.0
  * ════════════════════════════════════════════════════════════════
  *
- *  [하드웨어 연결도]
+ *  [Hardware connection]
  *
  *      ESP32-S3 (DOOR_SW_PIN = GPIO 42)
  *         │
- *         │ HIGH 출력 (3.3V)
+ *         │ HIGH output (3.3V)
  *         ↓
- *       [150 Ω]  ← 전류 제한 저항 (필수, 약 13.7 mA 유도)
+ *       [150 Ω]  ← current-limiting resistor (required, gives about 13.7 mA)
  *         │
  *         ↓
  *       ┌─────────────────┐
- *       │   AQY212EH      │  솔리드스테이트 릴레이 (포토 커플러 + MOSFET)
- *       │   (애노드 입력) │
+ *       │   AQY212EH      │  solid-state relay (photocoupler + MOSFET)
+ *       │   (anode input) │
  *       │                 │
- *       │   출력 (접점)   │  ──→ 도어락 오픈 버튼 단자에 병렬 연결
+ *       │   output (contact) ──→ wired in parallel with the door-lock open-button terminals
  *       └─────────────────┘
  *
- *    [150 Ω 저항값 계산]
- *      VF (LED 순방향 전압) = 1.25 V
- *      GPIO HIGH (3.3 V) 에서 LED 에 걸리는 전압 = 3.3 - 1.25 = 2.05 V
- *      I = V/R = 2.05 / 150 = 약 13.7 mA
- *      AQY212EH 는 IF = 5 ~ 30 mA 범위에서 정상 동작 → 안전 영역.
- *      (더 큰 저항을 쓰면 LED 가 약하게 점등되어 릴레이 스위칭 실패 가능)
+ *    [Calculating the 150 Ω resistor]
+ *      VF (LED forward voltage) = 1.25 V
+ *      Voltage across the resistor with GPIO HIGH (3.3 V) = 3.3 - 1.25 = 2.05 V
+ *      I = V/R = 2.05 / 150 = about 13.7 mA
+ *      The AQY212EH works normally at IF = 5 to 30 mA → safe region.
+ *      (A larger resistor lights the LED weakly and the relay may fail to switch)
  *
- *    [AQY212EH 선택 이유]
- *      - 절연 전압 5000 Vrms → 도어락 전원과 MCU 전원 완전 격리
- *      - DIP 4핀 패키지 → 브레드보드/PCB 모두 편리
- *      - MOSFET 출력 → 접점 마모 없음, 수명 무제한에 가까움
- *      - 낮은 온 저항 → 도어락 신호 전압 강하 거의 없음
+ *    [Why the AQY212EH]
+ *      - 5000 Vrms isolation → door-lock and MCU supplies fully isolated
+ *      - 4-pin DIP package → easy on breadboard and PCB alike
+ *      - MOSFET output → no contact wear, practically unlimited life
+ *      - Low on-resistance → almost no voltage drop on the door-lock signal
  *
- *  [쿨다운 타이머 흐름]
+ *  [Cooldown timer flow]
  *
- *      door_ctrl_open() 호출
+ *      door_ctrl_open() called
  *           │
- *           ├─ s_locked == false 이면 계속 진행
+ *           ├─ continue only if s_locked == false
  *           ↓
- *      릴레이 1초 ON → OFF (One-Shot 펄스)
+ *      relay ON for 1 s → OFF (one-shot pulse)
  *           │
  *           ↓
  *      s_locked = true, s_retry_counter = 0
  *           │
- *           │   (매초 Ticker 가 door_ctrl_tick() 호출)
+ *           │   (the Ticker calls door_ctrl_tick() every second)
  *           ↓
  *      s_retry_counter++
  *           │
- *           ├─ 카운터 == 1 → EVT_DOOR_LOCKED (LED 청록)
+ *           ├─ counter == 1 → EVT_DOOR_LOCKED (LED cyan)
  *           │
- *           └─ 카운터 ≥ s_retry_timeout
+ *           └─ counter ≥ s_retry_timeout
  *                  ↓
- *              s_locked = false (쿨다운 해제)
- *              EVT_DOOR_LOCK_RELEASED (LED 녹색 대기)
+ *              s_locked = false (cooldown released)
+ *              EVT_DOOR_LOCK_RELEASED (LED green standby)
  *
- *  [Blocking delay 를 그대로 사용하는 이유]
+ *  [Why a blocking delay is kept]
  *
- *    door_ctrl_open_force() 안의 delay(DOOR_PULSE_MS) 는 1초 동안
- *    메인 루프를 블로킹합니다. 비동기/타이머 기반으로 바꿀 수 있지만
- *    현재 설계에서는 blocking 이 더 합리적입니다:
+ *    The delay(DOOR_PULSE_MS) inside door_ctrl_open_force() blocks the
+ *    main loop for 1 second. It could be made asynchronous or timer-based,
+ *    but in the current design blocking is more sensible:
  *
- *      1) BLE 스캔은 Core 0 의 NimBLE Task 에서 돌아감 → 영향 없음
- *      2) 도어 오픈은 하루에 많아야 수십 회 발생하는 드문 이벤트
- *      3) 1초 blocking 은 WDT 30초 타임아웃 대비 충분히 짧음
- *      4) 비동기 구현은 상태 머신 복잡도가 증가하고 버그 여지 커짐
+ *      1) The BLE scan runs in the NimBLE task on Core 0 → unaffected
+ *      2) Door openings are rare events, a few dozen a day at most
+ *      3) 1 s of blocking is short enough next to the 30 s WDT timeout
+ *      4) An asynchronous version complicates the state machine and invites bugs
  *
- *    즉 "간단함" 이 이 경우 최고의 설계. 실시간 제어가 아니라 가끔
- *    발생하는 물리 신호 생성이 임무이기 때문.
+ *    In other words, "simple" is the best design here, because the job is
+ *    generating an occasional physical signal, not real-time control.
  * ════════════════════════════════════════════════════════════════
  */
 #include "door_ctrl.h"
-#include "sys_state.h"       // FSM 이벤트 발행 (EVT_DOOR_OPEN 등)
-#include "ble_scanner.h"     // (미래 확장 예비)
+#include "sys_state.h"       // raises FSM events (EVT_DOOR_OPEN etc.)
+#include "ble_scanner.h"     // (reserved for future expansion)
 
 
 // ═══════════════════════════════════════════════════════════
-//  모듈 내부 상태
+//  Module-internal state
 // ═══════════════════════════════════════════════════════════
 //
-// 세 변수 모두 싱글 스레드 (메인 loop) 에서만 접근하므로 동기화 불필요.
-// Ticker 콜백은 타이머 Task 컨텍스트지만 단순 읽기/쓰기이고, 쿨다운
-// 카운트 정도의 정밀도는 경쟁이 발생해도 무해한 수준.
+// All three variables are accessed only from a single thread (the main
+// loop), so no synchronisation is needed. The Ticker callback runs in the
+// timer task context but only does simple reads/writes, and for something as
+// coarse as a cooldown count a race is harmless.
 
-static uint8_t  s_retry_timeout  = DOOR_RETRY_TIMEOUT;  // 쿨다운 길이 (초)
-static uint8_t  s_retry_counter  = 0;                   // 쿨다운 경과 (초)
-static bool     s_locked         = false;               // 쿨다운 중 플래그
+static uint8_t  s_retry_timeout  = DOOR_RETRY_TIMEOUT;  // cooldown length (s)
+static uint8_t  s_retry_counter  = 0;                   // cooldown elapsed (s)
+static bool     s_locked         = false;               // in-cooldown flag
 
 
 // ═══════════════════════════════════════════════════════════
-//  초기화
+//  Initialisation
 // ═══════════════════════════════════════════════════════════
 
-// GPIO 를 OUTPUT 으로 설정하고 안전한 기본값 (LOW = 릴레이 OFF) 로.
+// Set the GPIOs as OUTPUT with a safe default (LOW = relay OFF).
 //
-// [왜 LOW 에서 시작하는가]
-//   부팅 직후 릴레이가 ON 상태라면 의도하지 않은 도어 오픈이 발생할 수
-//   있습니다. pinMode 전에 이미 GPIO 는 floating → 외부 풀다운이 없다면
-//   알 수 없는 상태. 즉시 LOW 로 구동하여 확실히 끕니다.
+// [Why start LOW]
+//   If the relay were ON right after boot, the door could open unintentionally.
+//   Before pinMode the GPIO is floating → without an external pull-down its
+//   state is unknown. Drive it LOW at once to switch it off for certain.
 void door_ctrl_init() {
-    // 릴레이 제어 핀
+    // Relay control pin
     pinMode(DOOR_SW_PIN, OUTPUT);
-    digitalWrite(DOOR_SW_PIN, LOW);        // LOW = 릴레이 OFF
+    digitalWrite(DOOR_SW_PIN, LOW);        // LOW = relay OFF
 
-    // 근접 상태 출력 핀 (외부 LED/부저 연결용, 선택적 사용)
+    // Proximity status output pin (for an external LED/buzzer, optional)
     pinMode(PRESENCE_DET_PIN, OUTPUT);
     digitalWrite(PRESENCE_DET_PIN, LOW);
 
@@ -116,14 +117,14 @@ void door_ctrl_init() {
 
 
 // ═══════════════════════════════════════════════════════════
-//  오픈 API
+//  Open API
 // ═══════════════════════════════════════════════════════════
 
-// 일반 오픈 요청 — 쿨다운 체크 후 진행.
+// Normal open request — proceeds after checking the cooldown.
 //
-// BLE 근접 감지 루틴이 "이 iPhone 이 충분히 가깝다" 고 판단한 순간
-// 호출되는 메인 경로. 쿨다운 중이라면 아무 일도 일어나지 않고 false
-// 반환 (로그에 이유만 남김).
+// The main path, called the moment the BLE proximity routine decides
+// "this iPhone is close enough". During cooldown nothing happens and it
+// returns false (only the reason is logged).
 bool door_ctrl_open() {
     if (s_locked) {
         DBG("[DOOR] Locked (retry timeout %ds remaining)\n",
@@ -134,78 +135,78 @@ bool door_ctrl_open() {
     return true;
 }
 
-// 강제 오픈 — 쿨다운 무시.
+// Forced open — ignores the cooldown.
 //
-// 호출 경로:
-//   - CLI `unlock` 명령
-//   - 웹 UI 의 🔓 수동 오픈 버튼
-//   - 설치 후 릴레이 배선 테스트
+// Called from:
+//   - the CLI `unlock` command
+//   - the web UI's 🔓 manual open button
+//   - relay wiring tests after installation
 //
-// 릴레이를 DOOR_PULSE_MS (기본 1초) 동안 ON 한 뒤 OFF, 그 후 쿨다운 시작.
-// 이 함수가 리턴한 시점에는 이미 문이 열린 뒤이고 쿨다운이 걸려 있습니다.
+// Turns the relay ON for DOOR_PULSE_MS (default 1 s), then OFF, then starts
+// the cooldown. By the time this function returns the door has already
+// opened and the cooldown is in place.
 void door_ctrl_open_force() {
     DBGE("[DOOR] OPEN! pulse=%dms\n", DOOR_PULSE_MS);
 
-    // FSM 에 "도어 오픈 발생" 이벤트 통보.
-    // led_ctrl 이 이를 받아 파랑 1초 표시로 사용자에게 피드백.
+    // Notify the FSM of a "door open" event.
+    // led_ctrl picks it up and shows blue for 1 s as feedback to the user.
     sys_event(EVT_DOOR_OPEN);
 
-    // ── 실제 릴레이 제어 (One-shot 펄스) ────────────────
-    digitalWrite(DOOR_SW_PIN, HIGH);   // 릴레이 ON  → 도어락이 오픈 신호 감지
-    delay(DOOR_PULSE_MS);              // 1초 blocking (설계 근거는 파일 헤더 참조)
-    digitalWrite(DOOR_SW_PIN, LOW);    // 릴레이 OFF → 신호 종료
+    // ── Actual relay control (one-shot pulse) ────────────────
+    digitalWrite(DOOR_SW_PIN, HIGH);   // relay ON  → the door lock sees an open signal
+    delay(DOOR_PULSE_MS);              // 1 s blocking (rationale in the file header)
+    digitalWrite(DOOR_SW_PIN, LOW);    // relay OFF → signal ends
 
-    // ── 쿨다운 시작 ───────────────────────────────────
+    // ── Start the cooldown ───────────────────────────────────
     s_locked        = true;
     s_retry_counter = 0;
-    // 이후 door_ctrl_tick() 가 매초 카운트하다가 timeout 도달 시 해제.
+    // door_ctrl_tick() then counts every second and releases it at the timeout.
 }
 
 
 // ═══════════════════════════════════════════════════════════
-//  1초 Ticker 콜백 (쿨다운 카운트다운)
+//  1-second Ticker callback (cooldown countdown)
 // ═══════════════════════════════════════════════════════════
 //
-// 이 함수는 sys_state 의 Ticker 에서 1초마다 호출됩니다.
-// 쿨다운 상태가 아니면 즉시 리턴 → 오버헤드 거의 0.
+// Called every second from sys_state's Ticker.
+// Returns at once outside a cooldown → almost zero overhead.
 void door_ctrl_tick() {
-    if (!s_locked) return;   // 평상시 early-return
+    if (!s_locked) return;   // normal early return
 
     s_retry_counter++;
 
-    // 펄스 직후 (카운터 1초) 에 FSM 상태 전이 알림.
-    // led_ctrl 이 받아 파랑 → 청록 색으로 쿨다운 중임을 표시.
+    // Right after the pulse (counter at 1 s), tell the FSM to transition.
+    // led_ctrl picks it up and shows cyan instead of blue for the cooldown.
     if (s_retry_counter == 1) {
         sys_event(EVT_DOOR_LOCKED);
     }
 
-    // 쿨다운 완료 — 락 해제 후 다음 오픈 요청을 받을 준비.
+    // Cooldown finished — release the lock, ready for the next open request.
     if (s_retry_counter >= s_retry_timeout) {
         s_locked        = false;
         s_retry_counter = 0;
         DBG("[DOOR] Lock released.\n");
-        sys_event(EVT_DOOR_LOCK_RELEASED);   // LED: 청록 → 녹색 대기
+        sys_event(EVT_DOOR_LOCK_RELEASED);   // LED: cyan → green standby
     }
 }
 
 
 // ═══════════════════════════════════════════════════════════
-//  상태 조회 / 설정
+//  State query / settings
 // ═══════════════════════════════════════════════════════════
 
 bool door_ctrl_is_locked() { return s_locked; }
 
-// 쿨다운 시간 런타임 변경.
+// Change the cooldown time at run time.
 //
-// [경계값 보정]
-//   0초를 설정하면 오픈 즉시 락 해제 → 반복 오픈 가능 → 설계 의도 위반.
-//   그래서 1초 미만은 1초로 강제 보정.
-//   상한은 NVS 슬롯 크기 (uint8_t, 255초) 자체가 정해줌.
+// [Bounds correction]
+//   Setting 0 s would release the lock right after opening → repeated
+//   openings → against the design intent. So anything below 1 s is forced to 1 s.
+//   The upper limit is set by the NVS slot size itself (uint8_t, 255 s).
 //
-// [NVS 저장은 별도]
-//   이 함수는 메모리 상의 값만 바꿉니다. 영속화하려면 호출자가
-//   device_registry::save_door_timeout (또는 해당 유사 API) 를
-//   함께 호출해야 합니다.
+// [Saving to NVS is separate]
+//   This function only changes the in-memory value. To persist it, the
+//   caller must also call device_registry::save_door_timeout (or a similar API).
 void door_ctrl_set_timeout(uint8_t sec) {
     if (sec < 1) sec = 1;
     s_retry_timeout = sec;

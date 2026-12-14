@@ -1,51 +1,51 @@
 /*
  * ════════════════════════════════════════════════════════════════
  *  FABLE Door Proximity
- *  ble_server.cpp — BLE GATT Server 구현
+ *  ble_server.cpp — BLE GATT server (implementation)
  *
- *  Copyright (c) 2026 Woo Hyuk Joon (우혁준, 오즈시스템)
+ *  Copyright (c) 2026 Woo Hyuk Joon (OZSYSTEM)
  *  License: CC BY-NC 4.0
  *
  *  Target: NimBLE-Arduino 2.5.0, Arduino-ESP32 3.3.x
  * ════════════════════════════════════════════════════════════════
  *
- *  [이 파일의 구조]
- *    1. HID Report Descriptor (더미 키보드 정의)
- *    2. FableServerCallbacks 클래스 (연결/해제/인증 콜백)
- *    3. server_init() — HID + HRS 서비스 구성 및 초기 광고 시동
- *    4. 광고 제어 함수들 (Appearance 교차 광고 포함)
- *    5. server_task() — 콜백에서 예약된 작업 + 토글 처리
+ *  [Structure of this file]
+ *    1. HID report descriptor (a dummy keyboard definition)
+ *    2. FableServerCallbacks class (connect/disconnect/authentication callbacks)
+ *    3. server_init() — builds the HID + HRS services and kicks off initial advertising
+ *    4. Advertising control functions (including alternating Appearance)
+ *    5. server_task() — work scheduled by callbacks + toggle handling
  *
- *  [Apple Watch 페어링을 동시에 지원하는 방식]
- *    iPhone 의 BT 설정은 HID 프로파일 중심으로 기기를 표시하지만,
- *    Apple Watch 의 설정 메뉴는 "Health Devices" 섹션에서 Heart Rate
- *    Service (HRS, 0x180D) 를 가진 기기만 보여줍니다. 두 메뉴 모두에
- *    노출되게 하려면 다음 기법이 필요합니다:
- *      - HRS (0x180D) 서비스를 GATT 에 상주시킴
- *      - 페어링 모드 동안 500 ms 마다 Appearance 를 HID ⇄ HRS 토글
- *      - UUID 리스트는 항상 HID + HRS 모두 광고
- *      - Name 은 Scan Response 전용 (Adv Data 31 bytes 를 UUID 에 양보)
- *      - 실제 심박 notify 는 절대 전송 안 함 → 건강 앱과 충돌 없음
+ *  [How Apple Watch pairing is supported at the same time]
+ *    iPhone BT settings list devices mainly by HID profile, but the Apple
+ *    Watch's settings menu shows only devices with the Heart Rate Service
+ *    (HRS, 0x180D) in its "Health Devices" section. To appear in both menus
+ *    these techniques are needed:
+ *      - keep the HRS (0x180D) service resident in GATT
+ *      - during pairing mode, toggle the Appearance HID ⇄ HRS every 500 ms
+ *      - always advertise both HID + HRS in the UUID list
+ *      - put the name only in the Scan Response (leaving the 31 adv bytes to the UUIDs)
+ *      - never send an actual heart-rate notify → no conflict with the Health app
  *
- *  [설계 핵심 패턴 — "콜백은 예약만, 실행은 loop()"]
- *    BLE 콜백 내부에서 재부팅 / disconnect 같은 무거운 작업을 직접
- *    수행하면 NimBLE 스택 내부 상태가 손상될 수 있습니다.
- *    → 콜백에서는 static 플래그만 세팅하고, 실제 작업은 loop() 가
- *      호출하는 server_task() 에서 처리합니다.
+ *  [Key design pattern — "callbacks only schedule, loop() executes"]
+ *    Doing heavy work such as a reboot or disconnect directly inside a BLE
+ *    callback can corrupt NimBLE's internal state.
+ *    → Callbacks only set static flags; the actual work is done in
+ *      server_task(), which loop() calls.
  *
- *  [RPA 기반 신원 확인 흐름]
- *    iPhone 또는 Apple Watch 가 연결해 오면:
- *      1) onConnect                   → startSecurity() 호출
- *      2) NimBLE 내부 SMP 프로토콜     → IRK 교환
- *      3) onAuthenticationComplete    → IRK 확보
- *      4) 3 경로 검증 (peer_irk / val_irk / reversed)
- *      5) RPA 검증 성공한 IRK 만 registry 에 저장
- *      6) disconnect 예약 → 재부팅 예약
+ *  [RPA-based identity confirmation flow]
+ *    When an iPhone or Apple Watch connects:
+ *      1) onConnect                   → calls startSecurity()
+ *      2) NimBLE's internal SMP       → IRK exchange
+ *      3) onAuthenticationComplete    → IRK obtained
+ *      4) three-path check (peer_irk / val_irk / reversed)
+ *      5) only an IRK that passes the RPA check is saved to the registry
+ *      6) schedule a disconnect → schedule a reboot
  *
- *  [페어링 진입 경로 통일]
- *    물리 학습키 / USB CLI / 웹 UI "페어링 시작" 버튼 — 세 경로 모두
- *    ble_server_start_pairing() 으로 수렴합니다. 즉 모든 진입 경로에서
- *    동일한 FSM 전이가 일어나며, 로그 메시지도 통일됩니다.
+ *  [One entry path into pairing]
+ *    Physical learn key / USB CLI / web UI "start pairing" button — all
+ *    three converge on ble_server_start_pairing(). So every entry path
+ *    causes the same FSM transition and the log messages are unified.
  * ════════════════════════════════════════════════════════════════
  */
 #include "ble_server.h"
@@ -55,7 +55,7 @@
 #include "utils.h"
 #include "ble_scanner.h"
 
-// NimBLE 내부 C API 헤더 (peer_keys 접근용)
+// NimBLE internal C API headers (to reach peer_keys)
 extern "C" {
   #include "host/ble_store.h"
   int ble_hs_pvcy_our_irk(const uint8_t **out_irk);
@@ -63,57 +63,58 @@ extern "C" {
 
 
 // ═══════════════════════════════════════════════════════════
-//  전역 변수 (외부 공개)
+//  Global variables (public)
 // ═══════════════════════════════════════════════════════════
-// NimBLE 라이브러리의 ble_sm.c 패치로, 페어링 SMP 중 peer IRK가
-// 생성되는 시점에 이 전역에 복사됩니다. (원본 NimBLE은 peer_keys를
-// 내부에만 두고 노출하지 않아 이 패치로 추출)
+// Through the patch to ble_sm.c in the NimBLE library, the peer IRK is
+// copied into this global the moment it is created during pairing SMP.
+// (Stock NimBLE keeps peer_keys internal and does not expose them, so the
+// patch extracts it)
 uint8_t g_nimble_peer_irk[16] = {0};
 
-bool g_device_connected = false;  // 현재 BT 연결 중인지
-bool g_pairing_mode     = false;  // 페어링 모드 활성
-int  g_connected_rssi   = 0;      // (미사용, 향후 확장용)
+bool g_device_connected = false;  // whether a BT connection is active
+bool g_pairing_mode     = false;  // pairing mode active
+int  g_connected_rssi   = 0;      // (unused, for future expansion)
 
 
 // ═══════════════════════════════════════════════════════════
-//  모듈 내부 상태
+//  Module-internal state
 // ═══════════════════════════════════════════════════════════
 static NimBLEServer* s_server = nullptr;
 static char     s_dev_name[40]   = {0};                   // "FABLE-XXXXXXXX-KEY"
-static bool     s_do_disconnect  = false;                 // disconnect 예약
+static bool     s_do_disconnect  = false;                 // disconnect scheduled
 static uint16_t s_conn_handle    = BLE_HS_CONN_HANDLE_NONE;
 
-// 콜백에서 직접 재부팅하면 BLE 스택 꼬임 → loop 컨텍스트로 예약
+// Rebooting directly in a callback tangles the BLE stack → schedule it into the loop context
 static bool        s_reboot_pending = false;
 static const char* s_reboot_reason  = nullptr;
 
-// ── 페어링 모드 Appearance 교차 광고 상태 ────────────────
-// iPhone은 HID(0x03C1)로, Apple Watch는 HRS(0x0340) Appearance로
-// 각자 선호 카테고리에 이 기기를 노출시킵니다. 광고 한 패킷에는
-// Appearance가 하나만 들어가므로, 페어링 모드 동안 server_task()가
-// 500ms 주기로 두 값을 번갈아 광고합니다.
-// UUID 리스트는 토글과 무관하게 항상 HID + HRS 둘 다 포함됩니다.
-static bool     s_adv_appearance_is_hid   = true;         // 현재 Appearance (true=HID, false=HRS)
-static uint32_t s_last_appearance_toggle  = 0;            // 마지막 토글 시각 (millis)
-static constexpr uint32_t APPEARANCE_TOGGLE_MS = 500;     // 토글 주기
+// ── Alternating-Appearance state in pairing mode ────────────────
+// The iPhone sees this device in its preferred category through the HID
+// (0x03C1) Appearance, the Apple Watch through the HRS (0x0340) one. Only one
+// Appearance fits in an advert packet, so during pairing mode server_task()
+// alternates the two values every 500 ms.
+// The UUID list always contains both HID + HRS regardless of the toggle.
+static bool     s_adv_appearance_is_hid   = true;         // current Appearance (true=HID, false=HRS)
+static uint32_t s_last_appearance_toggle  = 0;            // time of the last toggle (millis)
+static constexpr uint32_t APPEARANCE_TOGGLE_MS = 500;     // toggle period
 
 
 // ═══════════════════════════════════════════════════════════
-//  HID Report Descriptor (더미 키보드)
+//  HID report descriptor (dummy keyboard)
 // ═══════════════════════════════════════════════════════════
-// [목적] iPhone/Watch BT 설정에 HID 기기로 표시되게 함. 실제 키
-//        입력은 전혀 보내지 않음.
+// [Purpose] Makes it appear as an HID device in iPhone/Watch BT settings.
+//           It never sends any actual key input.
 //
-// [구조 요약] 표준 USB HID Keyboard의 최소 형태:
-//   - Modifier byte (8 bits): Ctrl, Shift, Alt, GUI 등
-//   - Reserved byte (8 bits): 항상 0x00
-//   - Key array (6 bytes): 동시에 누른 키 최대 6개
+// [Structure] The minimal form of a standard USB HID keyboard:
+//   - Modifier byte (8 bits): Ctrl, Shift, Alt, GUI etc.
+//   - Reserved byte (8 bits): always 0x00
+//   - Key array (6 bytes): up to 6 keys pressed at once
 //
-// [HID Descriptor 해석]
+// [Reading the HID descriptor]
 //   0x05 0x01  Usage Page (Generic Desktop)
 //   0x09 0x06  Usage (Keyboard)
 //   0xA1 0x01  Collection (Application)
-//     ... (Modifier 비트 필드)
+//     ... (modifier bit field)
 //     ... (Reserved byte)
 //     ... (Key array)
 //   0xC0       End Collection
@@ -145,14 +146,14 @@ static const uint8_t s_hid_report_map[] = {
 
 
 // ═══════════════════════════════════════════════════════════
-//  IRK 추출 (Bond Store에서)
+//  IRK extraction (from the bond store)
 // ═══════════════════════════════════════════════════════════
 
-// NimBLE의 bond store(NVS)에서 Identity Address로 peer IRK 조회.
-// ble_store_read_peer_sec는 NimBLE 내부 API.
+// Looks up the peer IRK by identity address in NimBLE's bond store (NVS).
+// ble_store_read_peer_sec is a NimBLE internal API.
 //
-// 이 함수는 g_nimble_peer_irk(RAM 전역)과 별개로, 실제 영속 저장된
-// bond 레코드를 읽어옵니다. 두 값이 다를 수 있어 양쪽 모두 확인.
+// Separately from g_nimble_peer_irk (a RAM global), this function reads the
+// bond record actually persisted. The two may differ, so both are checked.
 static bool extract_irk_from_bond(const NimBLEAddress& id_addr,
                                    uint8_t* irk_out) {
     struct ble_store_key_sec   key = {};
@@ -170,12 +171,12 @@ static bool extract_irk_from_bond(const NimBLEAddress& id_addr,
 
 
 // ═══════════════════════════════════════════════════════════
-//  Server 콜백 (연결/해제/인증 이벤트 처리)
+//  Server callbacks (connect/disconnect/authentication events)
 // ═══════════════════════════════════════════════════════════
 class FableServerCallbacks : public NimBLEServerCallbacks {
 
-    // ── onConnect: 연결 성공 직후 호출 ──────────────────────
-    // 이 시점엔 아직 인증/암호화 안 됨. Security 프로세스 시작시킴.
+    // ── onConnect: called right after a connection succeeds ──────────────────────
+    // Not yet authenticated/encrypted at this point. Kicks off the security process.
     void onConnect(NimBLEServer* srv,
                    NimBLEConnInfo& info) override {
         uint16_t handle = info.getConnHandle();
@@ -188,18 +189,18 @@ class FableServerCallbacks : public NimBLEServerCallbacks {
              info.getAddress().toString().c_str(), handle);
         DBGE("[SERVER] MTU=%d\n", NimBLEDevice::getMTU());
 
-        // 모든 연결은 Security 요청 (Bond 검증 또는 신규 페어링)
-        //   - 페어링 모드 + 신규 기기: SMP로 Bonding 시작
-        //   - 페어링 모드 + 기존 기기: 기존 Bond 재사용 또는 재생성
-        //   - 일반 모드: 기존 Bond로 Auth → 없으면 onAuthenticationComplete(bonded=false) → disconnect
+        // Every connection requests security (bond check or new pairing)
+        //   - pairing mode + new device: start bonding via SMP
+        //   - pairing mode + known device: reuse or recreate the existing bond
+        //   - normal mode: auth with the existing bond → if none, onAuthenticationComplete(bonded=false) → disconnect
         NimBLEDevice::startSecurity(handle);
     }
 
-    // ── onDisconnect: 연결 해제 시 ──────────────────────────
-    // reason 코드는 BLE 스펙의 HCI error code.
+    // ── onDisconnect: on disconnection ──────────────────────────
+    // reason is an HCI error code from the BLE spec.
     //   0x213 = Remote User Terminated
     //   0x216 = Connection Terminated by Local Host
-    //   기타 에러는 NimBLE 소스의 ble_hs.h 참조
+    //   for other errors see ble_hs.h in the NimBLE source
     void onDisconnect(NimBLEServer* srv,
                       NimBLEConnInfo& info, int reason) override {
         uint16_t handle = info.getConnHandle();
@@ -211,12 +212,12 @@ class FableServerCallbacks : public NimBLEServerCallbacks {
             s_conn_handle      = BLE_HS_CONN_HANDLE_NONE;
             s_do_disconnect    = false;
 
-            // 페어링 모드에서 끊겼다면 = 페어링 완료 → 재부팅
-            // (onAuthenticationComplete에서 g_pairing_mode를 false로 바꾸지 않으면
-            //  여기서 성공으로 간주하고 재부팅 예약)
+            // Disconnected in pairing mode = pairing complete → reboot
+            // (if onAuthenticationComplete did not set g_pairing_mode to false,
+            //  this counts as success and a reboot is scheduled)
             if (g_pairing_mode) {
                 sys_event(EVT_PAIRING_OK);
-                DBGE("[SERVER] 페어링 완료 → 재부팅\n");
+                DBGE("[SERVER] pairing complete → reboot\n");
                 g_pairing_mode    = false;
                 s_reboot_pending  = true;
                 s_reboot_reason   = "pairing complete";
@@ -224,39 +225,39 @@ class FableServerCallbacks : public NimBLEServerCallbacks {
             }
         }
 
-        // 페어링 모드가 아직 활성이고 재부팅 예약이 없으면 광고 재개
-        //   - 사용자가 페어링 취소했거나 연결 실패한 경우
-        //   - 60초 타임아웃 내에 다시 시도 가능하게 광고 재개
+        // If pairing mode is still active and no reboot is scheduled, resume advertising
+        //   - the user cancelled pairing or the connection failed
+        //   - advertising resumes so it can be retried within the 60 s timeout
         if (!s_reboot_pending && g_pairing_mode) {
-            DBG("[SERVER] 페어링 모드 지속 → 광고 재개\n");
+            DBG("[SERVER] pairing mode continues → advertising resumed\n");
             server_set_pairing_adv(true);
             server_start_advertising();
         }
     }
 
-    // ── onAuthenticationComplete: 페어링/인증 완료 ─────────
-    // 이 콜백이 이 프로젝트의 핵심. iPhone의 IRK를 여기서 추출.
+    // ── onAuthenticationComplete: pairing/authentication complete ─────────
+    // This callback is the heart of the project. The iPhone's IRK is extracted here.
     //
-    // [호출 순서]
-    //   1. iPhone이 연결 요청
-    //   2. onConnect → startSecurity() 호출
-    //   3. SMP 프로토콜로 페어링 진행 (사용자 팝업 등)
-    //   4. Bonding 완료 → onAuthenticationComplete 여기
-    //   5. IRK 추출 → 슬롯 저장 → disconnect
-    //   6. onDisconnect → 재부팅 예약
+    // [Call order]
+    //   1. the iPhone requests a connection
+    //   2. onConnect → calls startSecurity()
+    //   3. pairing proceeds via the SMP protocol (user pop-up etc.)
+    //   4. bonding complete → here, onAuthenticationComplete
+    //   5. extract the IRK → save to a slot → disconnect
+    //   6. onDisconnect → schedule a reboot
     void onAuthenticationComplete(NimBLEConnInfo& info) override {
         bool bonded = info.isBonded();
         DBG("[SERVER] Auth complete bonded=%d\n", bonded);
 
-        // Bond 실패면 즉시 종료
+        // If bonding failed, end at once
         if (!bonded) {
             s_do_disconnect = true;
             return;
         }
 
-        // ── 주소 정보 추출 ──────────────────────────────────
-        // OTA Address: iPhone이 광고/연결에 사용한 RPA (또는 public)
-        // ID  Address: IRK로 해석된 실제 Identity Address (public)
+        // ── Extract the address information ──────────────────────────────────
+        // OTA address: the RPA (or public) the iPhone used to advertise/connect
+        // ID  address: the real identity address resolved with the IRK (public)
         NimBLEAddress ota_addr = info.getAddress();
         NimBLEAddress id_addr  = info.getIdAddress();
         DBG("[SERVER] OTA Addr: %s (type=%d)\n",
@@ -264,18 +265,18 @@ class FableServerCallbacks : public NimBLEServerCallbacks {
         DBG("[SERVER] ID  Addr: %s (type=%d)\n",
             id_addr.toString().c_str(), id_addr.getType());
 
-        // ── IRK 3경로 추출 및 검증 ──────────────────────────
-        // IRK는 3곳에서 얻을 수 있음. 모두 시도하고 OTA 주소 검증으로 정답 선택.
-        //   경로 1: g_nimble_peer_irk (ble_sm.c 패치로 실시간 캡처)
-        //   경로 2: bond store (NVS 영속 저장)
-        //   경로 3: peer_irk를 reverse한 것 (엔디안 이슈 대비)
+        // ── Extract and verify the IRK by three paths ──────────────────────────
+        // The IRK can be obtained from three places. Try them all and pick the right one by checking the OTA address.
+        //   path 1: g_nimble_peer_irk (captured live by the ble_sm.c patch)
+        //   path 2: bond store (persisted in NVS)
+        //   path 3: peer_irk reversed (in case of an endianness issue)
         uint8_t irk[16] = {0};
         const uint8_t* raw = ota_addr.getVal();
 
         bool ota_is_rpa = (ota_addr.getType() == BLE_ADDR_RANDOM) &&
                           ((raw[5] & 0xC0) == 0x40);
 
-        // 경로 1 로그 출력
+        // log path 1
         DBG("[SERVER] peer_keys.irk: %02X %02X %02X %02X %02X %02X %02X %02X"
             " %02X %02X %02X %02X %02X %02X %02X %02X\n",
             g_nimble_peer_irk[0],g_nimble_peer_irk[1],
@@ -287,7 +288,7 @@ class FableServerCallbacks : public NimBLEServerCallbacks {
             g_nimble_peer_irk[12],g_nimble_peer_irk[13],
             g_nimble_peer_irk[14],g_nimble_peer_irk[15]);
 
-        // 경로 2: Bond Store에서 읽기
+        // Path 2: read from the bond store
         uint8_t val_irk[16] = {0};
         if (extract_irk_from_bond(id_addr, val_irk)) {
             DBG("[SERVER] val.irk      : %02X %02X %02X %02X %02X %02X %02X %02X"
@@ -298,133 +299,133 @@ class FableServerCallbacks : public NimBLEServerCallbacks {
                 val_irk[12],val_irk[13],val_irk[14],val_irk[15]);
         }
 
-        // ── OTA 주소가 RPA면 IRK 각각에 대해 검증 ──────────
+        // ── If the OTA address is an RPA, check each IRK against it ──────────
         if (ota_is_rpa) {
             bool ok_peer = scanner_rpa_check(raw, g_nimble_peer_irk);
             bool ok_val  = scanner_rpa_check(raw, val_irk);
 
-            // 경로 3: peer_irk 뒤집어서 시도 (엔디안 이슈)
+            // path 3: try peer_irk reversed (endianness issue)
             uint8_t peer_rev[16];
             for (int i = 0; i < 16; i++) peer_rev[i] = g_nimble_peer_irk[15-i];
             bool ok_peer_rev = scanner_rpa_check(raw, peer_rev);
 
-            DBG("[SERVER] OTA 검증: peer_irk=%d val_irk=%d peer_irk_rev=%d\n",
+            DBG("[SERVER] OTA check: peer_irk=%d val_irk=%d peer_irk_rev=%d\n",
                 ok_peer, ok_val, ok_peer_rev);
 
-            // 성공한 경로를 저장 (우선순위: peer > peer_rev > val)
+            // store the path that succeeded (priority: peer > peer_rev > val)
             if (ok_peer)          memcpy(irk, g_nimble_peer_irk, 16);
             else if (ok_peer_rev) memcpy(irk, peer_rev, 16);
             else if (ok_val)      memcpy(irk, val_irk, 16);
             else {
-                // 전부 실패 → peer_irk로라도 저장 시도 (디버깅용)
+                // all failed → try saving peer_irk anyway (for debugging)
                 memcpy(irk, g_nimble_peer_irk, 16);
-                DBG("[SERVER] ⚠️ OTA 검증 실패 → peer_irk 저장\n");
+                DBG("[SERVER] ⚠️ OTA check failed → saving peer_irk\n");
             }
         } else {
-            // RPA 아니면 검증 불가 → peer_irk 그대로 사용
+            // not an RPA, so cannot verify → use peer_irk as is
             memcpy(irk, g_nimble_peer_irk, 16);
         }
 
-        // ── IRK 유효성 (모두 0x00이면 실패) ─────────────────
+        // ── IRK validity (fail if all 0x00) ─────────────────
         bool irk_valid = false;
         for (int i = 0; i < 16; i++) {
             if (irk[i] != 0x00) { irk_valid = true; break; }
         }
         if (!irk_valid) {
-            DBGE("[SERVER] IRK 모두 0x00 → disconnect\n");
+            DBGE("[SERVER] IRK all 0x00 → disconnect\n");
             s_do_disconnect = true;
             return;
         }
 
-        // ── 페어링 모드: 기기 저장 + 재부팅 예약 ────────────
+        // ── Pairing mode: save the device + schedule a reboot ────────────
         if (g_pairing_mode) {
-            //   - IRK와 Identity Address로 슬롯에 저장
-            //   - 기존 슬롯이면 그 번호로 덮어쓰기 (재학습)
-            //   - RSSI는 0으로 마킹 → 재부팅 후 스캔으로 자동 학습
-            //   - 레이블은 기본값(DEV00 등), CLI rename으로 수동 변경 안내
+            //   - save to a slot with the IRK and identity address
+            //   - for an existing slot, overwrite that number (re-learning)
+            //   - RSSI marked 0 → learned automatically by scanning after the reboot
+            //   - label is the default (DEV00 etc.); hint to rename it manually with CLI rename
             uint8_t slot = registry_save_device(irk, id_addr.getVal());
 
             if (slot < MAX_DEVICE_NUM) {
-                registry_update_rssi(slot, 0);   // 재부팅 후 자동 학습 대상
-                DBGE("[SERVER] 📝 슬롯 %d 등록 완료 (레이블: DEV%02d)\n", slot, slot);
-                DBGE("[SERVER] 📏 RSSI 학습 예약 (재부팅 후 자동 수집)\n");
-                DBGE("[SERVER] 💡 터미널에서 'rename %d <이름>' 으로 이름 설정 가능\n",
+                registry_update_rssi(slot, 0);   // to be learned automatically after the reboot
+                DBGE("[SERVER] 📝 slot %d registered (label: DEV%02d)\n", slot, slot);
+                DBGE("[SERVER] 📏 RSSI learning scheduled (collected automatically after reboot)\n");
+                DBGE("[SERVER] 💡 set a name in the terminal with 'rename %d <name>'\n",
                      slot);
             } else {
-                DBGE("[SERVER] ⚠️ 기기 저장 실패\n");
+                DBGE("[SERVER] ⚠️ failed to save the device\n");
             }
             s_do_disconnect = true;
-            // onDisconnect에서 g_pairing_mode가 아직 true면 재부팅 예약됨
+            // if g_pairing_mode is still true in onDisconnect, a reboot is scheduled
         }
-        // [일반 모드 분기 제거됨]
-        //   평상시 광고 OFF라 연결 자체가 거의 발생 안 함.
-        //   만약 예외적 연결이 있더라도 s_do_disconnect=false 유지되므로
-        //   BLE 스택이 자동으로 정리 (connection timeout).
+        // [Normal-mode branch removed]
+        //   Advertising is normally OFF, so connections hardly ever happen.
+        //   Even if an exceptional connection occurs, s_do_disconnect stays
+        //   false and the BLE stack tidies up by itself (connection timeout).
     }
 };
 
 
 // ═══════════════════════════════════════════════════════════
-//  초기화 (setup에서 호출)
+//  Initialisation (called from setup)
 // ═══════════════════════════════════════════════════════════
 
-// [초기화 순서의 중요성]
-//   NimBLE의 내부 상태 머신은 초기화 순서에 민감합니다.
+// [Why initialisation order matters]
+//   NimBLE's internal state machine is sensitive to initialisation order.
 //   1. NimBLEDevice::init()
-//   2. 보안 설정 (setSecurity*)
-//   3. Server/Service 생성
-//   4. Characteristic 생성
-//   5. 광고 한 번 시작했다 중지 (GAP service 정상화)
+//   2. security settings (setSecurity*)
+//   3. create the server/services
+//   4. create the characteristics
+//   5. start advertising once and stop (normalises the GAP service)
 void server_init(const char* dev_name) {
     strncpy(s_dev_name, dev_name, sizeof(s_dev_name) - 1);
     DBGE("[SERVER] BLE Name: %s\n", s_dev_name);
 
-    // ── 1) NimBLE 기본 초기화 ───────────────────────────
+    // ── 1) Basic NimBLE initialisation ───────────────────────────
     NimBLEDevice::init(s_dev_name);
-    NimBLEDevice::setMTU(256);                           // ATT MTU (최대 전송 단위)
-    NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC);   // 우리 기기 주소는 Public 고정
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9);              // 최대 출력 +9dBm
+    NimBLEDevice::setMTU(256);                           // ATT MTU (maximum transfer unit)
+    NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC);   // our device address is fixed Public
+    NimBLEDevice::setPower(ESP_PWR_LVL_P9);              // maximum power +9dBm
 
-    // ── 2) 보안 설정 (Bonding + MITM + Secure Conn) ─────
-    // - bond=true: Bonding 허용 (키 영속 저장)
-    // - mitm=true: Man-in-the-Middle 방지
-    // - sc=true  : LE Secure Connections (ECDH 기반)
+    // ── 2) Security settings (bonding + MITM + secure connections) ─────
+    // - bond=true: allow bonding (keys persisted)
+    // - mitm=true: man-in-the-middle protection
+    // - sc=true  : LE Secure Connections (ECDH based)
     NimBLEDevice::setSecurityAuth(true, true, true);
     NimBLEDevice::setSecurityPasskey(BLE_PASSKEY);
 
-    // IO 능력: 디스플레이/키보드 없음 → Just Works 페어링
-    // (사용자 팝업 "연결하시겠습니까?"에 OK 한 번으로 완료)
+    // IO capability: no display/keyboard → Just Works pairing
+    // (done with a single OK on the user pop-up "Connect?")
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
 
-    // ── 3) Server / Service 생성 ────────────────────────
+    // ── 3) Create the server / services ────────────────────────
     s_server = NimBLEDevice::createServer();
     s_server->setCallbacks(new FableServerCallbacks());
-    s_server->advertiseOnDisconnect(false);   // 연결 해제 시 자동 광고 금지
-    // NOTE: setDeviceName() 중복 호출 금지 - init()에서 이미 설정됨
-    //       중복 시 GAP service 재초기화 → assert 발생 가능
+    s_server->advertiseOnDisconnect(false);   // no automatic advertising on disconnect
+    // NOTE: never call setDeviceName() again - already set in init()
+    //       a second call reinitialises the GAP service → may assert
 
-    // ── 4) HID Service (0x1812) 구성 ─────────────────────
+    // ── 4) Build the HID service (0x1812) ─────────────────────
     NimBLEService* hid = s_server->createService(
         NimBLEUUID(HID_SVC_UUID));
 
     // HID Information: bcdHID=1.11 (0x0111), bCountryCode=0, flags=0x02
-    //   flags=0x02 = NormallyConnectable (일반 연결 가능 기기)
+    //   flags=0x02 = NormallyConnectable (an ordinarily connectable device)
     NimBLECharacteristic* hid_info = hid->createCharacteristic(
         NimBLEUUID(HID_INFO_UUID), NIMBLE_PROPERTY::READ);
     uint8_t hid_info_val[] = {0x11, 0x01, 0x00, 0x02};
     hid_info->setValue(hid_info_val, sizeof(hid_info_val));
 
-    // HID Control Point (호스트의 제어 요청 수신용, 미사용)
+    // HID Control Point (receives control requests from the host, unused)
     hid->createCharacteristic(
         NimBLEUUID(HID_CTRL_UUID),
         NIMBLE_PROPERTY::WRITE_NR);
 
-    // Report Map: 우리가 위에서 정의한 더미 키보드 descriptor
+    // Report Map: the dummy keyboard descriptor defined above
     NimBLECharacteristic* report_map = hid->createCharacteristic(
         NimBLEUUID(HID_REPORT_MAP_UUID), NIMBLE_PROPERTY::READ);
     report_map->setValue(s_hid_report_map, sizeof(s_hid_report_map));
 
-    // Report (Input): 실제 키 입력 데이터 (암호화된 상태에서만 읽기)
+    // Report (input): the actual key input data (readable only when encrypted)
     NimBLECharacteristic* report = hid->createCharacteristic(
         NimBLEUUID(HID_REPORT_UUID),
         NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY |
@@ -435,115 +436,116 @@ void server_init(const char* dev_name) {
     hid->start();
     DBG("[SERVER] HID service OK\n");
 
-    // ── 4-B) HRS Service (0x180D) 구성 ───────────────────────
-    // [목적] Apple Watch 블루투스 설정의 "Health Devices" 카테고리에
-    //        노출되기 위해 Heart Rate Service를 광고 + GATT에 등록.
-    //        실제 심박은 전송하지 않음 (notify 호출 없음)
-    //        → 건강 앱은 "데이터 없는 기기"로만 인식하여 기록하지 않음.
+    // ── 4-B) Build the HRS service (0x180D) ───────────────────────
+    // [Purpose] Advertise the Heart Rate Service + register it in GATT so the
+    //           device appears in the "Health Devices" category of the Apple
+    //           Watch's Bluetooth settings.
+    //           No actual heart rate is sent (no notify call)
+    //           → the Health app sees only "a device with no data" and records nothing.
     //
-    // [구성] 최소 characteristic 하나만:
+    // [Layout] Just one minimal characteristic:
     //        0x2A37 Heart Rate Measurement [NOTIFY], value={flags=0, HR=0}
-    //        Body Sensor Location / Control Point은 optional이라 미포함.
+    //          Body Sensor Location / Control Point are optional and left out.
     //
-    // [주의] HRS는 평상시에도 GATT 테이블에 상주. 광고에서만 토글.
-    //        이미 본딩된 기기가 GATT discovery 시 0x180D를 찾더라도
-    //        서비스가 존재하므로 disconnect 되지 않음.
+    // [Caution] HRS stays resident in the GATT table at all times; only the adverts toggle.
+    //           Even if an already bonded device looks for 0x180D during GATT
+    //           discovery, the service exists, so it is not disconnected.
     NimBLEService* hrs = s_server->createService(NimBLEUUID(HRS_SVC_UUID));
 
     // Heart Rate Measurement: NOTIFY only.
-    // HRS 표준상 암호화 요구 없음 — Apple Watch는 본딩 후에만
-    // 이 characteristic에 접근하므로 실질 보안 문제 없음.
+    // The HRS standard requires no encryption — the Apple Watch only reaches
+    // this characteristic after bonding, so there is no real security issue.
     NimBLECharacteristic* hrs_meas = hrs->createCharacteristic(
         NimBLEUUID(HRS_MEAS_UUID), NIMBLE_PROPERTY::NOTIFY);
-    uint8_t hrs_meas_val[2] = {0x00, 0x00};   // flags=0 (HR은 8bit), HR=0
+    uint8_t hrs_meas_val[2] = {0x00, 0x00};   // flags=0 (HR is 8-bit), HR=0
     hrs_meas->setValue(hrs_meas_val, sizeof(hrs_meas_val));
 
     hrs->start();
     DBG("[SERVER] HRS service OK (dummy, for Apple Watch)\n");
 
-    // ── 5) 광고 한 번 시작했다 즉시 중지 (핵심 트릭) ────
-    // BLE 스택(GAP service) 정상 초기화를 위해 광고를 한 번 켰다 끕니다.
-    // - init() 후 한 번도 광고 안 한 상태에서 나중에 getAdvertising()을 처음
-    //   호출하면 GAP service 재초기화가 트리거되어 assert 발생
-    // - 해결: init() 시점에 한 번 광고 → 100ms 대기 → 중지
-    // - 평상시는 광고 OFF 상태라 이 잠깐의 노출은 거의 인지되지 않음
-    server_set_pairing_adv(false);   // 광고 파라미터 설정
-    server_start_advertising();       // 한 번 시작
-    delay(100);                       // BLE 스택 안정화 시간
-    server_stop_advertising();        // 즉시 중지
+    // ── 5) Start advertising once and stop at once (the key trick) ────
+    // Advertising is switched on and off once so the BLE stack (GAP service) initialises properly.
+    // - if getAdvertising() is first called later, without ever having advertised
+    //   since init(), a GAP service reinitialisation is triggered and asserts
+    // - fix: advertise once at init() → wait 100 ms → stop
+    // - advertising is normally OFF, so this brief exposure is hardly noticed
+    server_set_pairing_adv(false);   // set the advertising parameters
+    server_start_advertising();       // start once
+    delay(100);                       // time for the BLE stack to settle
+    server_stop_advertising();        // stop at once
 
-    DBGE("[SERVER] 평상시 광고 OFF (학습키 짧게 눌러 페어링 모드 진입)\n");
+    DBGE("[SERVER] advertising normally OFF (short-press the learn key for pairing mode)\n");
     DBG("[SERVER] init OK\n");
 }
 
 
 // ═══════════════════════════════════════════════════════════
-//  광고 제어
+//  Advertising control
 // ═══════════════════════════════════════════════════════════
 
-// 광고 파라미터 및 데이터 설정 (정지 → 데이터 구성 → 재시작은 호출부)
-// fast_adv=true  → Pairing Mode (20~30ms, iPhone/Watch 빠른 발견)
-// fast_adv=false → Normal Mode  (100~200ms, init 시 1회만 경유)
+// Set the advertising parameters and data (stop → build data → the caller restarts)
+// fast_adv=true  → Pairing Mode (20-30 ms, fast discovery by iPhone/Watch)
+// fast_adv=false → Normal Mode  (100-200 ms, passed through only once at init)
 //
-// [페어링 모드 광고 구성]
+// [Pairing-mode advert layout]
 //   Adv Data:
 //     - Flags (3 bytes)
 //     - Complete List of 16-bit UUIDs: HID(0x1812) + HRS(0x180D)  (6 bytes)
-//     - Appearance: HID 또는 HRS (s_adv_appearance_is_hid 참조, 4 bytes)
-//     합계 ~13 bytes  (31 bytes 한도 내)
+//     - Appearance: HID or HRS (see s_adv_appearance_is_hid, 4 bytes)
+//     total ~13 bytes  (within the 31-byte limit)
 //   Scan Response:
 //     - Complete Local Name: "FABLE-XXXXXXXX-KEY"
 //
-// [왜 Name을 Adv Data에 안 넣었는가]
-//   Name(19자)만 해도 21 bytes. HID+HRS UUID 둘 다 넣으면 31바이트 초과.
-//   Scan Response는 Active Scanner가 별도로 요청하여 받아가므로
-//   iPhone/Watch 설정 메뉴 표시에는 문제 없음.
+// [Why the name is not in the adv data]
+//   The name (19 characters) alone takes 21 bytes. With both HID+HRS UUIDs it exceeds 31 bytes.
+//   An active scanner requests the Scan Response separately, so showing it
+//   in the iPhone/Watch settings menu is no problem.
 //
-// [평상시 (fast_adv=false) 구성]
-//   init 시에만 1회 경유 (GAP service 초기화용). 실 사용되지 않음.
-//   안전하게 HID 단독 구성으로 유지.
+// [Normal (fast_adv=false) layout]
+//   Passed through only once at init (to initialise the GAP service). Not used in practice.
+//   Kept safely as HID only.
 void server_set_pairing_adv(bool fast_adv) {
     NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-    adv->stop();   // 변경 전 기존 광고 확실히 중지
+    adv->stop();   // make sure the existing advert is stopped before changing it
 
     // ── Advertisement Data ───────────────────────────────────
     NimBLEAdvertisementData advData;
     advData.setFlags(0x06);    // LE General Discoverable + BR/EDR Not Supported
 
     if (g_pairing_mode) {
-        // 페어링 모드: HID + HRS 모두 광고 → iPhone & Apple Watch 양쪽 발견
+        // Pairing mode: advertise both HID + HRS → found by both iPhone & Apple Watch
         advData.addServiceUUID(NimBLEUUID(HID_SVC_UUID));
         advData.addServiceUUID(NimBLEUUID(HRS_SVC_UUID));
-        // Appearance는 토글 상태에 따라
+        // Appearance according to the toggle state
         advData.setAppearance(s_adv_appearance_is_hid
                               ? APPEARANCE_HID_KBD
                               : APPEARANCE_HRS_GEN);
     } else {
-        // 평상시 (init 경유용): HID만
+        // Normal (passed through at init): HID only
         advData.addServiceUUID(NimBLEUUID(HID_SVC_UUID));
         advData.setAppearance(APPEARANCE_HID_KBD);
     }
 
     if (fast_adv) {
-        // 20~30ms: iPhone/Watch가 1~2초 내 발견 가능
+        // 20-30 ms: iPhone/Watch can find it within 1-2 s
         adv->setMinInterval(0x20);   // 0x20 * 0.625ms = 20ms
         adv->setMaxInterval(0x30);   // 0x30 * 0.625ms = 30ms
-        // 페어링 모드에서 500ms마다 토글될 때마다 호출되므로
-        // ll=4(VERBOSE) 이상에서만 출력 — 평상시 ll=2/3에서는 조용
-        DBGV("[SERVER] 광고 → %s (Pairing, fast)\n",
+        // Called every time it toggles every 500 ms in pairing mode, so
+        // printed only at ll=4 (VERBOSE) and above — quiet at the usual ll=2/3
+        DBGV("[SERVER] advertising → %s (Pairing, fast)\n",
              g_pairing_mode
                ? (s_adv_appearance_is_hid ? "HID Keyboard" : "Heart Rate Sensor")
                : "HID Keyboard");
     } else {
-        // 100~200ms: 저전력 모드 (현재 사용 안 함, 초기화 시에만 경유)
+        // 100-200 ms: low-power mode (not used now, only passed through at init)
         adv->setMinInterval(0xA0);   // 100ms
         adv->setMaxInterval(0x140);  // 200ms
-        DBGV("[SERVER] 광고 → HID Keyboard (Normal, slow)\n");
+        DBGV("[SERVER] advertising → HID Keyboard (Normal, slow)\n");
     }
 
     adv->setAdvertisementData(advData);
 
-    // Scan Response에 Name 포함 (Adv Data 용량 절약)
+    // Name in the Scan Response (saves adv data space)
     NimBLEAdvertisementData scanResp;
     scanResp.setName(s_dev_name);
     adv->setScanResponseData(scanResp);
@@ -551,9 +553,9 @@ void server_set_pairing_adv(bool fast_adv) {
 
 void server_start_advertising() {
     NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-    if (adv->isAdvertising()) return;   // 이미 켜져있으면 무시
+    if (adv->isAdvertising()) return;   // ignore if already on
     adv->start();
-    // 페어링 모드 토글 시 500ms마다 호출되므로 ll=4(VERBOSE) 이상에서만 출력
+    // Called every 500 ms when toggling in pairing mode, so printed only at ll=4 (VERBOSE) and above
     DBGV("[SERVER] Advertising (name=%s)\n", s_dev_name);
 }
 
@@ -563,26 +565,26 @@ void server_stop_advertising() {
 
 
 // ═══════════════════════════════════════════════════════════
-//  페어링 모드 진입
+//  Entering pairing mode
 // ═══════════════════════════════════════════════════════════
 
-// 학습키 짧게 누름 또는 CLI `pr` 명령에서 호출.
-// - g_pairing_mode를 true로 세팅
-// - Appearance 토글 상태 초기화 (HID부터 시작)
-// - 광고를 완전히 껐다 다시 시작 (iPhone BT 캐시 우회)
-// - fast adv 파라미터 적용
+// Called on a short learn-key press or the CLI `pr` command.
+// - sets g_pairing_mode to true
+// - resets the Appearance toggle state (starting with HID)
+// - switches advertising fully off and on again (bypasses the iPhone BT cache)
+// - applies the fast adv parameters
 void server_set_pairing_mode(bool enable) {
     g_pairing_mode = enable;
     if (enable) {
-        // scanner_rssi_learn_reset() 호출 불필요:
-        //   페어링 완료 시 반드시 재부팅되고, scanner_init()에서 학습 버퍼 초기화됨
+        // No need to call scanner_rssi_learn_reset():
+        //   pairing always ends in a reboot, and scanner_init() resets the learning buffers
 
-        // 교차 광고 토글 상태 초기화: HID부터 시작, 첫 토글까지 500ms 확보
+        // Reset the alternating toggle state: start with HID, 500 ms until the first toggle
         s_adv_appearance_is_hid  = true;
         s_last_appearance_toggle = millis();
 
-        // iPhone BT 캐시 우회: 광고를 완전히 중지 후 재시작
-        // (같은 광고가 연속되면 iPhone이 "기존 기기"로 캐시 재사용)
+        // Bypass the iPhone BT cache: stop advertising fully, then restart
+        // (if the same advert continues, the iPhone reuses its cache as a "known device")
         NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
         adv->stop();
         delay(100);
@@ -590,31 +592,31 @@ void server_set_pairing_mode(bool enable) {
         server_set_pairing_adv(true);     // fast adv (20~30ms)
         server_start_advertising();
         DBGE("[SERVER] Pairing mode ON → Fast adv (HID ⇄ HRS toggle @500ms)\n");
-        DBGE("[SERVER] 💡 iPhone: 설정→Bluetooth\n");
-        DBGE("[SERVER] 💡 Watch:  설정→Bluetooth→Health Devices\n");
+        DBGE("[SERVER] 💡 iPhone: Settings→Bluetooth\n");
+        DBGE("[SERVER] 💡 Watch:  Settings→Bluetooth→Health Devices\n");
     }
 }
 
 
 // ═══════════════════════════════════════════════════════════
-//  loop 컨텍스트 작업 처리 (콜백에서 예약된 작업들)
+//  Work in the loop context (jobs scheduled by callbacks)
 // ═══════════════════════════════════════════════════════════
 
-// [왜 loop에서 처리하는가]
-//   BLE 콜백은 NimBLE 내부 Task 컨텍스트. 거기서 disconnect/재부팅을
-//   직접 호출하면 Task가 자기 자신을 끊는 상황 → 스택 손상.
-//   콜백에서는 플래그만 세우고, 여기서 순서대로 안전하게 처리.
+// [Why handle it in loop]
+//   BLE callbacks run in NimBLE's internal task context. Calling disconnect/
+//   reboot directly there means the task cutting itself off → stack corruption.
+//   Callbacks only raise flags; here they are handled safely in order.
 void server_task() {
-    // 1) 페어링 모드 Appearance 교차 광고
-    //    [목적] iPhone은 HID Appearance로, Apple Watch는 HRS Appearance로
-    //           각자 BT 설정에서 이 기기를 발견. 500ms마다 토글하여
-    //           양쪽 OS의 스캔 윈도우 안에 모두 관찰되게 함.
-    //    [가드] 아래 4가지가 모두 true일 때만 실행:
-    //           - g_pairing_mode        : 페어링 모드 ON
-    //           - !g_device_connected   : 연결 중이 아님 (IRK 교환 중 토글 금지)
-    //           - !s_do_disconnect      : disconnect 예약 없음
-    //           - !s_reboot_pending     : 재부팅 예약 없음
-    //    [구현] adv stop → data 재구성 → start (500ms 주기)
+    // 1) Alternating Appearance in pairing mode
+    //    [Purpose] The iPhone finds this device in its BT settings through the
+    //              HID Appearance, the Apple Watch through the HRS one. Toggling
+    //              every 500 ms makes both visible within each OS's scan window.
+    //    [Guards] runs only when all four are true:
+    //           - g_pairing_mode        : pairing mode ON
+    //           - !g_device_connected   : not connected (no toggling during the IRK exchange)
+    //           - !s_do_disconnect      : no disconnect scheduled
+    //           - !s_reboot_pending     : no reboot scheduled
+    //    [How] adv stop → rebuild data → start (every 500 ms)
     if (g_pairing_mode
         && !g_device_connected
         && !s_do_disconnect
@@ -627,33 +629,33 @@ void server_task() {
             NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
             if (adv->isAdvertising()) {
                 adv->stop();
-                server_set_pairing_adv(true);     // 새 Appearance 반영
+                server_set_pairing_adv(true);     // apply the new Appearance
                 server_start_advertising();
             }
         }
     }
 
-    // 2) disconnect 요청 처리
+    // 2) Handle a disconnect request
     if (s_do_disconnect) {
-        delay(DISCONNECT_DELAY_MS);   // 마지막 데이터 전송 여유
+        delay(DISCONNECT_DELAY_MS);   // room for the last data to go out
         server_disconnect();
         s_do_disconnect = false;
     }
 
-    // 3) 재부팅 요청 처리 (disconnect 완료 후 실행되어야 안전)
+    // 3) Handle a reboot request (safe only after the disconnect has finished)
     if (s_reboot_pending) {
-        delay(300);   // 로그 플러시 + disconnect 처리 완료 대기
+        delay(300);   // wait for the log flush + disconnect to finish
         utils_reboot(s_reboot_reason ? s_reboot_reason : "scheduled");
-        // utils_reboot()은 리턴하지 않음 (ESP.restart)
+        // utils_reboot() does not return (ESP.restart)
     }
 }
 
 
 // ═══════════════════════════════════════════════════════════
-//  강제 연결 해제
+//  Forced disconnect
 // ═══════════════════════════════════════════════════════════
 
-// 현재 연결을 서버 측에서 끊기. 콜백의 예약 처리 또는 CLI에서 호출.
+// Drop the current connection from the server side. Called by the callbacks' scheduled handling or the CLI.
 void server_disconnect() {
     if (s_server && s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         s_server->disconnect(s_conn_handle);

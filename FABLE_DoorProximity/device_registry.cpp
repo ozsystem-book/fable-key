@@ -1,38 +1,38 @@
 /*
  * ════════════════════════════════════════════════════════════════
  *  FABLE Door Proximity
- *  device_registry.cpp — NVS 기반 기기 등록소 구현
+ *  device_registry.cpp — NVS-based device registry (implementation)
  *
- *  Copyright (c) 2026 Woo Hyuk Joon (우혁준, 오즈시스템)
+ *  Copyright (c) 2026 Woo Hyuk Joon (OZSYSTEM)
  *  License: CC BY-NC 4.0
  * ════════════════════════════════════════════════════════════════
  *
- *  [NVS 사용 패턴]
+ *  [How NVS is used]
  *
- *    Arduino 의 Preferences 라이브러리로 NVS 를 감쌉니다:
- *      prefs.begin(namespace, false) : 네임스페이스 열기 (rw)
- *      prefs.putBytes / getBytes     : 구조체 단위 저장/로드
- *      prefs.putUInt / getUInt        : 단순 정수
- *      prefs.clear()                  : 이 네임스페이스 내 모든 키 삭제
+ *    NVS is wrapped with Arduino's Preferences library:
+ *      prefs.begin(namespace, false) : open a namespace (rw)
+ *      prefs.putBytes / getBytes     : save/load whole structs
+ *      prefs.putUInt / getUInt        : plain integers
+ *      prefs.clear()                  : delete every key in this namespace
  *
- *  [각 슬롯을 별도 키로 저장하는 이유]
+ *  [Why each slot is stored under its own key]
  *
- *    30개 슬롯을 하나의 큰 배열 (예: "all_devices") 로 저장하지 않고,
- *    "dev00", "dev01", ..., "dev29" 각각 별도 키로 저장합니다.
- *      장점 : 한 슬롯만 바뀌어도 그 키만 재기록 → Flash write 횟수 최소화
- *              (플래시 셀 수명 연장 — NVS 의 wear leveling 효과 극대화)
- *      단점 : 로딩 시 30번의 getBytes 호출 (하지만 부팅에서 1회뿐)
- *    임베디드의 일반적인 트레이드오프 — 드문 일 (로딩) 의 비용을 감수하고
- *    자주 일어나는 일 (개별 수정) 을 최적화.
+ *    Instead of storing the 30 slots as one big array (e.g. "all_devices"),
+ *    each is stored under a separate key: "dev00", "dev01", ..., "dev29".
+ *      Pro : when one slot changes, only that key is rewritten → fewest
+ *            flash writes (longer cell life — makes the most of NVS wear levelling)
+ *      Con : 30 getBytes calls when loading (but only once, at boot)
+ *    The usual embedded trade-off — accept the cost of the rare thing
+ *    (loading) to optimise the frequent thing (individual edits).
  *
- *  [매직 넘버 (EEPROM_MAGIC) 의 역할]
+ *  [Role of the magic number (EEPROM_MAGIC)]
  *
- *    NVS 의 첫 값을 읽어 기대한 매직과 비교합니다:
- *      일치     : 기존 데이터 그대로 사용
- *      불일치   : 첫 부팅 또는 구조체 레이아웃 변경 → NVS 전체 포맷
- *    펌웨어 버전 업으로 DeviceEntry 레이아웃이 바뀌면 config.h 의
- *    EEPROM_MAGIC 값을 올려주기만 하면 모든 사용자의 데이터가 자동으로
- *    초기화됩니다 (파편화된 옛 데이터 로드 시도 → crash 예방).
+ *    The first NVS value is read and compared with the expected magic:
+ *      match    : use the existing data as is
+ *      mismatch : first boot or a changed struct layout → format the whole namespace
+ *    When a firmware update changes the DeviceEntry layout, just bump
+ *    EEPROM_MAGIC in config.h and every user's data is reset automatically
+ *    (prevents crashes from trying to load stale, mismatched data).
  * ════════════════════════════════════════════════════════════════
  */
 #include "device_registry.h"
@@ -42,69 +42,69 @@
 
 
 // ═══════════════════════════════════════════════════════════
-//  전역 변수 정의
+//  Global variable definitions
 // ═══════════════════════════════════════════════════════════
-// 다른 모듈이 extern 으로 참조합니다. 단일 스레드 접근이 전제.
+// Referenced by other modules via extern. Single-threaded access is assumed.
 DeviceEntry g_devices[MAX_DEVICE_NUM];
 DeviceState g_states[MAX_DEVICE_NUM];
-uint8_t     g_rpos        = 0;       // Ring buffer 다음 위치
-uint8_t     g_valid_count = 0;       // 유효 슬롯 개수 캐시
+uint8_t     g_rpos        = 0;       // next ring buffer position
+uint8_t     g_valid_count = 0;       // cached count of valid slots
 
-// Preferences 핸들 — 모듈 공용.
+// Preferences handle — shared within the module.
 static Preferences prefs;
 
 
 // ═══════════════════════════════════════════════════════════
-//  내부 헬퍼 — NVS 키 생성
+//  Internal helper — build the NVS key
 // ═══════════════════════════════════════════════════════════
 //
-// 슬롯 인덱스를 "dev00", "dev01", ..., "dev29" 로 변환.
-// NVS 키는 최대 15 bytes 제한이 있으며, 우리는 5 bytes 로 충분.
+// Turn a slot index into "dev00", "dev01", ..., "dev29".
+// NVS keys are limited to 15 bytes; 5 bytes is plenty for us.
 static void make_key(char* buf, uint8_t idx) {
     snprintf(buf, 8, "%s%02d", NVS_KEY_DEV_PREFIX, idx);
 }
 
 
 // ═══════════════════════════════════════════════════════════
-//  초기화 — NVS 에서 모든 슬롯 로드
+//  Initialisation — load every slot from NVS
 // ═══════════════════════════════════════════════════════════
 //
-// setup() 에서 한 번 호출하며, 이 함수가 끝나면 다른 모듈이 바로
-// g_devices[] / g_states[] 를 참조할 수 있습니다.
+// Called once from setup(); once it finishes, other modules can use
+// g_devices[] / g_states[] straight away.
 void registry_init() {
-    // 네임스페이스 열기 (두 번째 인자 false = read-write).
-    // "fable_dp" 네임스페이스는 이 모듈만 사용. WiFi 쪽은 "fable_wifi".
+    // Open the namespace (second argument false = read-write).
+    // Only this module uses the "fable_dp" namespace. Wi-Fi uses "fable_wifi".
     prefs.begin(NVS_NAMESPACE, false);
 
-    // ── 매직 넘버 검증 ────────────────────────────────────
-    // 첫 부팅 또는 펌웨어 버전업으로 레이아웃이 바뀌면 여기서 포맷.
+    // ── Check the magic number ────────────────────────────────────
+    // On first boot, or when a firmware update changed the layout, format here.
     uint32_t magic = prefs.getUInt(NVS_KEY_MAGIC, 0);
     if (magic != EEPROM_MAGIC) {
         DBG("[REG] Magic mismatch (0x%08X). Initializing NVS...\n", magic);
-        prefs.clear();                            // fable_dp 네임스페이스 내 모든 키 삭제
-        prefs.putUInt(NVS_KEY_MAGIC, EEPROM_MAGIC); // 새 매직 기록
+        prefs.clear();                            // delete every key in the fable_dp namespace
+        prefs.putUInt(NVS_KEY_MAGIC, EEPROM_MAGIC); // write the new magic
     }
 
-    // ── Ring buffer 위치 복원 ─────────────────────────────
+    // ── Restore the ring buffer position ─────────────────────────────
     g_rpos = (uint8_t)prefs.getUInt(NVS_KEY_RPOS, 0);
-    if (g_rpos >= MAX_DEVICE_NUM) g_rpos = 0;     // 방어적 범위 체크
+    if (g_rpos >= MAX_DEVICE_NUM) g_rpos = 0;     // defensive range check
 
-    // ── 모든 슬롯을 RAM 에 로드 ───────────────────────────
+    // ── Load every slot into RAM ───────────────────────────
     g_valid_count = 0;
     char key[8];
     for (uint8_t i = 0; i < MAX_DEVICE_NUM; i++) {
         make_key(key, i);
         size_t len = prefs.getBytes(key, &g_devices[i], sizeof(DeviceEntry));
 
-        // 키가 없거나 크기 불일치 (옛 구조체 레이아웃) → 0 으로 초기화
+        // key missing or size mismatch (old struct layout) → zero it
         if (len != sizeof(DeviceEntry)) {
             memset(&g_devices[i], 0, sizeof(DeviceEntry));
         }
 
-        // 유효 슬롯 카운트
+        // count valid slots
         if (g_devices[i].valid == 0xFF) g_valid_count++;
 
-        // 런타임 상태는 항상 0 에서 시작 (미감지)
+        // run-time state always starts at 0 (not detected)
         memset(&g_states[i], 0, sizeof(DeviceState));
     }
 
@@ -113,28 +113,28 @@ void registry_init() {
 
 
 // ═══════════════════════════════════════════════════════════
-//  신규 기기 저장
+//  Saving a new device
 // ═══════════════════════════════════════════════════════════
 //
-// [동작 순서]
-//   1) 중복 검사 — 같은 IRK 가 이미 있으면 그 슬롯 반환 (재학습 허용)
-//   2) 빈 슬롯 탐색 — 낮은 번호부터 valid != 0xFF 인 곳
-//   3) 모두 차면 Ring Buffer — g_rpos 위치 덮어쓰기
+// [Sequence]
+//   1) duplicate check — if the same IRK exists, return that slot (re-learning allowed)
+//   2) find an empty slot — lowest number first where valid != 0xFF
+//   3) if all are full, ring buffer — overwrite the g_rpos position
 //
-// 반환 : 슬롯 번호 (0 ~ MAX_DEVICE_NUM-1). 실패 시 MAX_DEVICE_NUM 반환은
-//        현재 구현에서는 절대 발생하지 않음 (Ring Buffer 로 fallback).
+// Returns: slot number (0 to MAX_DEVICE_NUM-1). Returning MAX_DEVICE_NUM on
+//          failure never happens in the current implementation (falls back to the ring buffer).
 uint8_t registry_save_device(const uint8_t* irk, const uint8_t* id_addr) {
-    // ── 1) 중복 확인 ──────────────────────────────────────
-    // 이미 등록된 iPhone 을 다시 페어링하는 경우 = RSSI 재학습 목적.
-    // 새 슬롯을 만들지 않고 기존 슬롯을 반환하여 레이블 등을 보존.
+    // ── 1) Duplicate check ──────────────────────────────────────
+    // Pairing an already registered iPhone again = the aim is RSSI re-learning.
+    // Return the existing slot instead of making a new one, preserving the label etc.
     uint8_t dup_idx;
     if (registry_find_irk(irk, dup_idx)) {
         DBGE("[REG] Already registered at slot %d → return existing\n", dup_idx);
         return dup_idx;
     }
 
-    // ── 2) 빈 슬롯 탐색 ───────────────────────────────────
-    uint8_t slot = MAX_DEVICE_NUM;   // 못 찾으면 MAX 유지
+    // ── 2) Find an empty slot ───────────────────────────────────
+    uint8_t slot = MAX_DEVICE_NUM;   // stays MAX if none is found
     for (uint8_t i = 0; i < MAX_DEVICE_NUM; i++) {
         if (g_devices[i].valid != 0xFF) {
             slot = i;
@@ -142,28 +142,28 @@ uint8_t registry_save_device(const uint8_t* irk, const uint8_t* id_addr) {
         }
     }
 
-    // ── 3) 빈 슬롯 없으면 Ring Buffer 로 덮어쓰기 ────────
+    // ── 3) No empty slot: overwrite via the ring buffer ────────
     if (slot == MAX_DEVICE_NUM) {
         slot = g_rpos % MAX_DEVICE_NUM;
         DBGE("[REG] Full! Overwrite slot %d (ring buffer)\n", slot);
     }
 
-    // ── 슬롯 데이터 구성 ──────────────────────────────────
-    memset(&g_devices[slot], 0, sizeof(DeviceEntry));  // 잔여 데이터 완전 제거
-    g_devices[slot].valid          = 0xFF;             // 유효 플래그
-    g_devices[slot].rssi_threshold = 0;                // 재부팅 후 자동 학습 대기
+    // ── Build the slot data ──────────────────────────────────
+    memset(&g_devices[slot], 0, sizeof(DeviceEntry));  // wipe any leftover data
+    g_devices[slot].valid          = 0xFF;             // valid flag
+    g_devices[slot].rssi_threshold = 0;                // wait for automatic learning after reboot
     memcpy(g_devices[slot].irk, irk, 16);
     if (id_addr) memcpy(g_devices[slot].id_addr, id_addr, 6);
-    // 기본 레이블 "DEV00", "DEV01", ... — 사용자가 CLI/웹에서 변경 가능
+    // Default label "DEV00", "DEV01", ... — the user can change it from the CLI/web
     snprintf(g_devices[slot].label, sizeof(g_devices[slot].label),
              "DEV%02d", slot);
 
-    // ── NVS 즉시 기록 ─────────────────────────────────────
+    // ── Write to NVS immediately ─────────────────────────────────────
     char key[8];
     make_key(key, slot);
     prefs.putBytes(key, &g_devices[slot], sizeof(DeviceEntry));
 
-    // Ring buffer 포인터 전진 — 다음 꽉 찬 상태에서 이 위치를 덮어씀
+    // Advance the ring buffer pointer — this position is overwritten next time it is full
     g_rpos = (slot + 1) % MAX_DEVICE_NUM;
     prefs.putUInt(NVS_KEY_RPOS, g_rpos);
 
@@ -175,11 +175,11 @@ uint8_t registry_save_device(const uint8_t* irk, const uint8_t* id_addr) {
 
 
 // ═══════════════════════════════════════════════════════════
-//  RSSI 임계값 갱신
+//  Updating the RSSI threshold
 // ═══════════════════════════════════════════════════════════
 //
-// 학습 완료 시 자동 호출, 또는 사용자가 "재학습 요청" 시 rssi=0 으로 호출.
-// 매번 NVS 쓰기가 발생하므로 고주파 호출은 피해야 합니다 (Flash 수명).
+// Called automatically when learning completes, or with rssi=0 when the user
+// asks to re-learn. Every call writes NVS, so avoid high-frequency calls (flash life).
 bool registry_update_rssi(uint8_t idx, int8_t rssi) {
     if (idx >= MAX_DEVICE_NUM) return false;
     if (g_devices[idx].valid != 0xFF) return false;
@@ -196,40 +196,40 @@ bool registry_update_rssi(uint8_t idx, int8_t rssi) {
 
 
 // ═══════════════════════════════════════════════════════════
-//  기기 레이블 갱신 (UTF-8 안전)
+//  Updating the device label (UTF-8 safe)
 // ═══════════════════════════════════════════════════════════
 //
-// UTF-8 인코딩 규칙 :
+// UTF-8 encoding rules:
 //   0xxxxxxx                                  — ASCII (1 byte)
-//   110xxxxx 10xxxxxx                         — 2-byte (라틴 확장)
-//   1110xxxx 10xxxxxx 10xxxxxx                — 3-byte (한글, CJK)
-//   11110xxx 10xxxxxx 10xxxxxx 10xxxxxx       — 4-byte (이모지 등)
+//   110xxxxx 10xxxxxx                         — 2 bytes (Latin extended)
+//   1110xxxx 10xxxxxx 10xxxxxx                — 3 bytes (Hangul, CJK)
+//   11110xxx 10xxxxxx 10xxxxxx 10xxxxxx       — 4 bytes (emoji etc.)
 //
-//   10xxxxxx 로 시작하는 바이트는 "continuation byte" (연속 바이트) 로,
-//   문자의 중간 부분입니다. 여기서 자르면 글자 깨짐.
+//   A byte starting 10xxxxxx is a "continuation byte", the middle part of a
+//   character. Cutting there breaks the character.
 //
-// 알고리즘 :
-//   len 이 LABEL_MAX-1 (null 위한 1 byte 확보) 을 초과하면 len = LABEL_MAX-1 로.
-//   그 다음 (label[len] & 0xC0) == 0x80 이 참이면 len 을 한 바이트씩 감소.
-//   → continuation 바이트에서 벗어나 "문자 경계" 로 물러남.
+// Algorithm:
+//   If len exceeds LABEL_MAX-1 (keeping 1 byte for the null), set len = LABEL_MAX-1.
+//   Then, while (label[len] & 0xC0) == 0x80 is true, decrease len one byte at a time.
+//   → backs out of continuation bytes to a "character boundary".
 bool registry_set_label(uint8_t idx, const char* label) {
     if (idx >= MAX_DEVICE_NUM) return false;
     if (g_devices[idx].valid != 0xFF) return false;
     if (!label || !*label) return false;
 
-    // 1) 우선 단순 길이 제한 적용 (null 자리 1 byte 확보)
+    // 1) First apply the plain length limit (keep 1 byte for the null)
     size_t len = strlen(label);
     if (len > LABEL_MAX - 1) len = LABEL_MAX - 1;
 
-    // 2) UTF-8 문자 경계로 후퇴
-    //    0xC0 = 11000000, 0x80 = 10000000 → continuation 비트 패턴 검사
+    // 2) Back off to a UTF-8 character boundary
+    //    0xC0 = 11000000, 0x80 = 10000000 → test for the continuation bit pattern
     while (len > 0 && (label[len] & 0xC0) == 0x80) len--;
 
-    // 3) 버퍼 전체 클리어 후 len 바이트 복사 (null 자동 보장)
+    // 3) Clear the whole buffer, then copy len bytes (null guaranteed)
     memset(g_devices[idx].label, 0, LABEL_MAX);
     memcpy(g_devices[idx].label, label, len);
 
-    // 4) NVS 반영
+    // 4) Apply to NVS
     char key[8];
     make_key(key, idx);
     prefs.putBytes(key, &g_devices[idx], sizeof(DeviceEntry));
@@ -240,11 +240,11 @@ bool registry_set_label(uint8_t idx, const char* label) {
 
 
 // ═══════════════════════════════════════════════════════════
-//  특정 슬롯 삭제
+//  Deleting one slot
 // ═══════════════════════════════════════════════════════════
 //
-// 해당 슬롯의 RAM + NVS 를 모두 초기화. valid 는 0x00 으로 설정되어
-// "삭제됨" 상태로 남습니다 (빈 슬롯과 구분 필요 없으므로 사실상 동일).
+// Resets both the RAM and NVS copies of the slot. valid is set to 0x00, so it
+// stays as "deleted" (effectively the same as empty; no need to tell them apart).
 bool registry_delete(uint8_t idx) {
     if (idx >= MAX_DEVICE_NUM) return false;
     if (g_devices[idx].valid != 0xFF) return false;
@@ -263,38 +263,38 @@ bool registry_delete(uint8_t idx) {
 
 
 // ═══════════════════════════════════════════════════════════
-//  전체 초기화 (NVS 포맷 + NimBLE 본드 삭제 + 재부팅)
+//  Full reset (format NVS + delete NimBLE bonds + reboot)
 // ═══════════════════════════════════════════════════════════
 //
-// [registry_delete(모든 슬롯) 과의 차이]
-//   - nvs_flash_erase() 로 NVS *파티션 전체* 포맷 → 매직 넘버까지 사라짐
-//   - NimBLE::deleteAllBonds 까지 함께 호출하면 iPhone 측 "내 기기"
-//     목록의 잔여 본드 정보도 정리됩니다
-//   - 재부팅 시 registry_init 가 "첫 부팅" 으로 인식 → 깨끗한 초기 상태
+// [Difference from registry_delete(every slot)]
+//   - nvs_flash_erase() formats the *whole* NVS partition → even the magic number is gone
+//   - also calling NimBLE::deleteAllBonds cleans up leftover bond
+//     information in the iPhone side's "My Devices" list
+//   - on reboot registry_init sees a "first boot" → a clean initial state
 //
-// [호출 경로]
-//   - CLI `factory` 명령 (관리자 수동)
-//   - 웹 API /api/sys/factory_all (Phase 2)
-//   - 물리 학습키 10초 장눌림 (LONGKEY_SEC)
+// [Called from]
+//   - the CLI `factory` command (administrator, manual)
+//   - the web API /api/sys/factory_all (Phase 2)
+//   - holding the physical learn key for 10 s (LONGKEY_SEC)
 //
-// [주의] 이 함수는 리턴하지 않습니다 (utils_reboot 호출).
+// [Caution] This function does not return (calls utils_reboot).
 void registry_delete_all() {
-    DBGE("[REG] NVS 전체 포맷 → 재부팅\n");
-    delay(200);                // 비동기 로그 플러시 대기
-    nvs_flash_erase();         // NVS 파티션 포맷
-    nvs_flash_init();          // 재초기화 (다음 부팅 대비)
-    utils_reboot("del all");   // 여기서 종료 (return 안 함)
+    DBGE("[REG] Formatting all of NVS → reboot\n");
+    delay(200);                // wait for the asynchronous log to flush
+    nvs_flash_erase();         // format the NVS partition
+    nvs_flash_init();          // re-initialise (ready for the next boot)
+    utils_reboot("del all");   // ends here (does not return)
 }
 
 
 // ═══════════════════════════════════════════════════════════
-//  IRK 로 슬롯 찾기 (선형 검색)
+//  Find a slot by IRK (linear search)
 // ═══════════════════════════════════════════════════════════
 //
-// 30개 규모라 선형 검색으로 충분 (해시 테이블은 과함).
-// 사용처:
-//   - registry_save_device() : 중복 등록 방지
-//   - ble_server 의 onAuthenticationComplete() : 연결 후 기기 식별
+// With 30 entries a linear search is enough (a hash table is overkill).
+// Used by:
+//   - registry_save_device() : preventing duplicate registration
+//   - ble_server's onAuthenticationComplete() : identifying the device after connection
 bool registry_find_irk(const uint8_t* irk, uint8_t& idx) {
     for (uint8_t i = 0; i < MAX_DEVICE_NUM; i++) {
         if (g_devices[i].valid != 0xFF) continue;
@@ -308,11 +308,11 @@ bool registry_find_irk(const uint8_t* irk, uint8_t& idx) {
 
 
 // ═══════════════════════════════════════════════════════════
-//  디버그 목록 출력
+//  Debug list output
 // ═══════════════════════════════════════════════════════════
 //
-// CLI 의 `list` 명령은 serial_cli 에서 별도 포맷팅합니다.
-// 이 함수는 순수 디버그용 (registry 내부 덤프 확인).
+// The CLI `list` command is formatted separately in serial_cli.
+// This function is purely for debugging (dumping the registry's internals).
 void registry_print_all() {
     DBGE("[REG] ── Device List (%d registered) ──\n", g_valid_count);
     for (uint8_t i = 0; i < MAX_DEVICE_NUM; i++) {
@@ -323,7 +323,7 @@ void registry_print_all() {
              i,
              g_devices[i].irk[0],  g_devices[i].irk[1],
              g_devices[i].irk[14], g_devices[i].irk[15],
-             // id_addr 은 little-endian 저장 → 사람이 읽는 순서로 뒤집어 출력
+             // id_addr is stored little-endian → reverse it into human-readable order
              g_devices[i].id_addr[5], g_devices[i].id_addr[4],
              g_devices[i].id_addr[3], g_devices[i].id_addr[2],
              g_devices[i].id_addr[1], g_devices[i].id_addr[0],
@@ -334,12 +334,12 @@ void registry_print_all() {
 
 
 // ═══════════════════════════════════════════════════════════
-//  스캔 플래그 초기화
+//  Clearing the scan flags
 // ═══════════════════════════════════════════════════════════
 //
-// 매 스캔 주기 시작 직전에 호출. 이번 주기에 보이는 기기만 scan_seen
-// = true 로 업데이트되고, 주기 종료 시점에 false 인 기기는 "이번에 못 봤다"
-// 로 판단해 miss_timer 를 증가시킵니다.
+// Called just before each scan period starts. Only devices seen this period
+// get scan_seen = true; at the end of the period those still false are taken
+// as "not seen this time" and their miss_timer is increased.
 void registry_clear_scan_flags() {
     for (uint8_t i = 0; i < MAX_DEVICE_NUM; i++) {
         g_states[i].scan_seen = false;
@@ -348,7 +348,7 @@ void registry_clear_scan_flags() {
 
 
 // ═══════════════════════════════════════════════════════════
-//  유효 기기 수 조회
+//  Valid device count
 // ═══════════════════════════════════════════════════════════
 uint8_t registry_valid_count() {
     return g_valid_count;

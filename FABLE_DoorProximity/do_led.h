@@ -2,51 +2,52 @@
 /*
  * ════════════════════════════════════════════════════════════════
  *  FABLE Door Proximity
- *  do_led.h — RGB LED 저수준 드라이버 (WS2812B)
+ *  do_led.h — low-level RGB LED driver (WS2812B)
  *
- *  Copyright (c) 2026 Woo Hyuk Joon (우혁준, 오즈시스템)
+ *  Copyright (c) 2026 Woo Hyuk Joon (OZSYSTEM)
  *  License: CC BY-NC 4.0
  * ════════════════════════════════════════════════════════════════
  *
- *  [이 모듈의 위치]
- *    2계층 LED 아키텍처의 "저수준 드라이버" 에 해당합니다.
+ *  [Where this module sits]
+ *    It is the "low-level driver" of a two-layer LED architecture.
  *
  *        ┌──────────────────────────────┐
- *        │   sys_state (FSM 이벤트)      │
+ *        │   sys_state (FSM events)     │
  *        └──────────────┬───────────────┘
  *                       ↓  do_led_post("R,G,B,dur,mode[,period]")
  *        ┌──────────────────────────────┐
- *        │   do_led  ← 이 파일          │   "명령 받으면 실행"
- *        │   (타이밍 + 상태 관리)        │
+ *        │   do_led  ← this file        │   "execute what it is told"
+ *        │   (timing + state)           │
  *        └──────────────┬───────────────┘
  *                       ↓ neopixelWrite()
  *        ┌──────────────────────────────┐
- *        │   WS2812B 물리 LED            │
+ *        │   WS2812B physical LED       │
  *        └──────────────────────────────┘
  *
- *    상위 계층 (sys_state / led_ctrl) 은 "언제 어떤 색을 얼마나 보일지"
- *    를 결정하고, 이 모듈은 그 명령을 받아 정확히 실행합니다.
+ *    The upper layer (sys_state / led_ctrl) decides "which colour to
+ *    show, when, and for how long"; this module receives that command
+ *    and carries it out exactly.
  *
- *  [명령 포맷 문자열]
+ *  [Command format string]
  *    "R,G,B,duration_ms,mode[,period_ms]"
- *      R, G, B       : 0~255 각 채널 밝기
- *      duration_ms   : 전체 지속 시간 (ms), 0 = 무한
- *      mode          : "on" 또는 "blink"
- *      period_ms     : 점멸 한 사이클의 길이 (blink 모드일 때만 유효)
+ *      R, G, B       : brightness of each channel, 0-255
+ *      duration_ms   : total duration (ms), 0 = forever
+ *      mode          : "on" or "blink"
+ *      period_ms     : length of one blink cycle (blink mode only)
  *
- *  [사용 예]
- *    do_led_post("0,15,0,0,blink,1000");   // 녹색 무한 1초 점멸
- *    do_led_post("0,0,15,1000,on");        // 파랑 1초 ON 후 OFF
- *    do_led_post("0,15,15,0,on");          // 청록 상시 ON
- *    do_led_post("15,0,0,3000,blink,250"); // 빨강 3초간 250ms 점멸
+ *  [Examples]
+ *    do_led_post("0,15,0,0,blink,1000");   // green, blink every 1 s, forever
+ *    do_led_post("0,0,15,1000,on");        // blue on for 1 s, then off
+ *    do_led_post("0,15,15,0,on");          // cyan, steady on
+ *    do_led_post("15,0,0,3000,blink,250"); // red, 250 ms blink for 3 s
  *
- *  [설계 원칙]
- *    이 모듈은 "명령 받으면 실행" 만 합니다.
- *    "어떤 상태에서 어떤 색을 보여줄지" 는 상위 계층 (sys_state 또는
- *    led_ctrl) 이 판단합니다. 역할을 분리해 둬야 드라이버가 다른
- *    프로젝트에서도 그대로 재사용됩니다.
+ *  [Design principle]
+ *    This module only "executes what it is told".
+ *    "Which colour to show in which state" is decided by the upper
+ *    layer (sys_state or led_ctrl). Keeping the roles apart lets the
+ *    driver be reused unchanged in other projects.
  *
- *  [의존성]
+ *  [Dependencies]
  *    - Arduino.h : neopixelWrite(), millis()
  *    - config.h  : RGB_LED_PIN
  * ════════════════════════════════════════════════════════════════
@@ -57,21 +58,23 @@
 
 // ── API ───────────────────────────────────────────────────
 
-// 모듈 초기화. LED OFF 상태로 시작. setup() 에서 한 번 호출.
+// Initialise the module. Starts with the LED off. Call once from setup().
 void do_led_init();
 
-// 명령 문자열 수신 및 실행.
-// 형식은 위 주석 참조. 파싱 실패 시 조용히 무시 (안전 정책).
-// 호출 즉시 첫 색상이 반영되고, 이후 do_led_loop() 가 점멸과
-// 지속 시간 만료를 처리합니다.
+// Receive and execute a command string.
+// See the format above. A parse failure is silently ignored (safe policy).
+// The first colour is applied immediately; do_led_loop() then handles
+// blinking and the expiry of the duration.
 void do_led_post(const char* cmd);
 
-// 메인 loop() 에서 매 순회마다 호출.
-// 점멸 토글, 지속 시간 만료 처리를 담당. Non-blocking (즉시 리턴).
-// 호출 간격이 점멸 period 보다 충분히 짧아야 정확한 점멸이 됩니다.
-// (현재 프로젝트는 loop 주기 < 10 ms → 250 ms 점멸까지 깔끔)
+// Call on every pass of the main loop().
+// Handles blink toggling and duration expiry. Non-blocking (returns at once).
+// The call interval must be well below the blink period for accurate
+// blinking. (In this project the loop period is < 10 ms → clean down to
+// a 250 ms blink)
 void do_led_loop();
 
-// 즉시 OFF. 현재 실행 중인 명령을 취소하고 LED 를 끕니다.
-// 주로 상태 전환 시 이전 상태의 잔여 점멸을 끊기 위해 사용.
+// Off immediately. Cancels the running command and turns the LED off.
+// Mainly used to cut off the previous state's leftover blinking on a
+// state change.
 void do_led_off();

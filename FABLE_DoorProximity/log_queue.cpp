@@ -1,57 +1,57 @@
 /*
  * ════════════════════════════════════════════════════════════════
  *  FABLE Door Proximity
- *  log_queue.cpp — FreeRTOS Queue 기반 비동기 로그 구현
+ *  log_queue.cpp — asynchronous logging on a FreeRTOS queue (implementation)
  *
- *  Copyright (c) 2026 Woo Hyuk Joon (우혁준, 오즈시스템)
+ *  Copyright (c) 2026 Woo Hyuk Joon (OZSYSTEM)
  *  License: CC BY-NC 4.0
  * ════════════════════════════════════════════════════════════════
  *
- *  [왜 비동기 로그가 필요한가 — 수치로 보는 이유]
+ *  [Why asynchronous logging is needed — in numbers]
  *
- *    Serial.print() 는 UART 하드웨어와 직접 통신합니다.
- *    115200 baud = 약 14400 bytes/초 전송 속도.
- *    한 줄 평균 80 bytes 로 가정하면 한 줄 출력에 약 7 ms 소요.
+ *    Serial.print() talks to the UART hardware directly.
+ *    115200 baud = a transfer rate of about 14,400 bytes/s.
+ *    Assuming an average line of 80 bytes, printing one line takes about 7 ms.
  *
- *    BLE 콜백에서 7 ms 블로킹이 발생하면:
- *      - 그 시간 동안 다음 광고 패킷 (5~20 ms 주기) 이 스택 큐에 쌓임
- *      - 큐가 넘치면 패킷 드롭 → IRK 검증 기회 상실
- *      - 최악의 경우 NimBLE 내부 타임아웃으로 스캔 중단
+ *    If a BLE callback blocks for 7 ms:
+ *      - the next advert packets (every 5-20 ms) pile up in the stack's queue
+ *      - when that queue overflows packets are dropped → chances to verify the IRK are lost
+ *      - at worst, an internal NimBLE timeout stops the scan
  *
- *    ISR 안이라면 더 심각:
- *      - 다른 인터럽트가 모두 지연됨 (네스팅 제약)
- *      - Watchdog Timer 에 직접적 위협
+ *    Inside an ISR it is even worse:
+ *      - every other interrupt is delayed (nesting constraints)
+ *      - a direct threat to the watchdog timer
  *
- *    해결 : 로그를 큐에 "복사만" 하고 즉시 리턴 (수 μs 소요),
- *           실제 UART 전송은 전용 Consumer Task 가 Core 1 에서 담당.
+ *    Solution: only "copy" the log into a queue and return at once (a few μs);
+ *              the actual UART transmission is done by a dedicated consumer task on Core 1.
  *
- *  [Core 배분 설계]
+ *  [Core allocation]
  *
- *    ESP32-S3 는 듀얼 코어입니다.
- *      - Core 0 : NimBLE 스택, WiFi 스택 (Espressif 기본 설계)
- *      - Core 1 : Arduino loop (메인 어플리케이션)
+ *    The ESP32-S3 is dual-core.
+ *      - Core 0 : NimBLE stack, Wi-Fi stack (Espressif's default layout)
+ *      - Core 1 : Arduino loop (the main application)
  *
- *    로그 Task 를 Core 1 고정하면:
- *      - Core 0 의 BLE/WiFi 와 완전 병렬 처리
- *      - loop 와는 같은 코어지만 우선순위가 낮아 loop 방해 안 함
+ *    Pinning the log task to Core 1 means:
+ *      - it runs fully in parallel with BLE/Wi-Fi on Core 0
+ *      - it shares a core with loop but has a lower priority, so it does not disturb loop
  *
- *  [메모리 구조]
+ *  [Memory layout]
  *
- *    Queue 슬롯 : 64 개 × 160 bytes = 10240 bytes (약 10 KB) 고정 할당
- *    - 각 슬롯이 독립된 버퍼 → 동기화 오버헤드 없음
- *    - heap 할당/해제 없음 → 단편화 걱정 없음
- *    - 넘치면 드롭 (silent fail) → 시스템 안정성 우선
+ *    Queue slots: 64 × 160 bytes = 10,240 bytes (about 10 KB), fixed allocation
+ *    - each slot is an independent buffer → no synchronisation overhead
+ *    - no heap allocation/free → no fragmentation worries
+ *    - drops on overflow (silent fail) → system stability comes first
  *
- *  [웹 UI 와의 연동]
+ *  [Link to the web UI]
  *
- *    Consumer Task 가 Serial 로 출력한 뒤 같은 메시지를 log_sse 모듈의
- *    링 버퍼에도 push 합니다. 이것으로 웹 로그 뷰어와 Serial 로그가
- *    항상 동기화됩니다. log_sse_push 는 매우 가볍기 때문 (memcpy 한 번) 에
- *    Consumer 측 부담은 거의 0.
+ *    After the consumer task prints to Serial, it pushes the same message
+ *    into the log_sse module's ring buffer as well. This keeps the web log
+ *    viewer and the Serial log always in sync. log_sse_push is very light
+ *    (a single memcpy), so the extra load on the consumer is almost nil.
  * ════════════════════════════════════════════════════════════════
  */
 #include "log_queue.h"
-#include "log_sse.h"     // 웹 로그 뷰어 링 버퍼로 브로드캐스트
+#include "log_sse.h"     // broadcast to the web log viewer's ring buffer
 #include "config.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -59,83 +59,83 @@
 
 
 // ═══════════════════════════════════════════════════════════
-//  큐/Task 튜닝 파라미터
+//  Queue/task tuning parameters
 // ═══════════════════════════════════════════════════════════
-#define LOG_MSG_MAX         160   // 한 줄 최대 길이. 초과분은 잘림 (vsnprintf)
-#define LOG_QUEUE_SIZE      64    // 큐 슬롯 개수. 부팅/페어링 같은 로그 폭발에 여유
-#define LOG_TASK_STACK      4096  // Consumer 스택. vprintf + Serial 호출 포함 여유
-#define LOG_TASK_PRIO       1     // 낮은 우선순위 (BLE/메인에 방해 안 되게)
-#define LOG_TASK_CORE       1     // Core 1 고정 (Core 0 은 NimBLE 이 사용)
-#define LOG_SEND_WAIT_MS    2     // 일반 호출 시 큐 가득 차면 최대 대기 (ms)
+#define LOG_MSG_MAX         160   // maximum line length. The rest is cut off (vsnprintf)
+#define LOG_QUEUE_SIZE      64    // number of queue slots. Headroom for log bursts at boot/pairing
+#define LOG_TASK_STACK      4096  // consumer stack. Room for vprintf + Serial calls
+#define LOG_TASK_PRIO       1     // low priority (so as not to disturb BLE/main)
+#define LOG_TASK_CORE       1     // pinned to Core 1 (Core 0 is used by NimBLE)
+#define LOG_SEND_WAIT_MS    2     // max wait (ms) on an ordinary call when the queue is full
 
-// 큐에 저장되는 메시지 단위. 고정 크기라 할당/해제가 일어나지 않음.
+// The unit of message stored in the queue. Fixed size, so nothing is allocated or freed.
 typedef struct {
     char buf[LOG_MSG_MAX];
 } LogMsg;
 
 
 // ═══════════════════════════════════════════════════════════
-//  모듈 내부 상태
+//  Module-internal state
 // ═══════════════════════════════════════════════════════════
-static QueueHandle_t s_log_queue = nullptr;   // FreeRTOS Queue 핸들
-static TaskHandle_t  s_log_task  = nullptr;   // Consumer Task 핸들
-static uint32_t      s_dropped   = 0;         // 누적 드롭 카운트 (진단)
+static QueueHandle_t s_log_queue = nullptr;   // FreeRTOS queue handle
+static TaskHandle_t  s_log_task  = nullptr;   // consumer task handle
+static uint32_t      s_dropped   = 0;         // accumulated drop count (diagnostics)
 
 
 // ═══════════════════════════════════════════════════════════
-//  Consumer Task (Core 1 전용)
+//  Consumer task (Core 1 only)
 // ═══════════════════════════════════════════════════════════
 //
-// 유일한 일 : 큐에서 메시지를 꺼내 Serial 로 출력, 그리고 SSE 버퍼로 복제.
+// Its only job: take messages from the queue, print them to Serial, and copy them to the SSE buffer.
 //
-// [xQueueReceive 의 대기 동작]
-//   portMAX_DELAY = 큐에 데이터가 들어올 때까지 무한 대기.
-//   이 대기는 FreeRTOS 레벨의 blocking 이므로 CPU 소모 0.
-//   큐에 메시지가 오면 즉시 깨어나서 처리.
+// [How xQueueReceive waits]
+//   portMAX_DELAY = wait forever until data arrives in the queue.
+//   This wait is blocking at the FreeRTOS level, so it uses no CPU.
+//   When a message arrives it wakes at once and handles it.
 //
-// [Serial.print 의 블로킹은 여기서는 문제 없음]
-//   이 Task 는 로그만 담당. 블로킹돼도 다른 Task 는 영향 없음.
-//   UART 송신이 끝날 때까지 느긋하게 기다리면 됨.
+// [Serial.print blocking is no problem here]
+//   This task only handles logs. If it blocks, no other task is affected.
+//   It can wait at leisure until the UART transmission finishes.
 static void log_task_fn(void* arg) {
     LogMsg msg;
     for (;;) {
         if (xQueueReceive(s_log_queue, &msg, portMAX_DELAY) != pdTRUE) continue;
 
-        // 1) UART 로 실제 송신 (blocking OK, 이 Task 만의 일)
+        // 1) Actually send over the UART (blocking OK, this task's job alone)
         DEBUG_SERIAL.print(msg.buf);
 
-        // 2) [Phase 2] 웹 로그 뷰어용 링 버퍼에도 동일 메시지 추가
-        //    log_sse_push 는 portMUX 보호된 memcpy + 카운터 증가로
-        //    Serial 대비 무시해도 될 만큼 빠름 (< 10 μs 수준).
+        // 2) [Phase 2] Add the same message to the web log viewer's ring buffer
+        //    log_sse_push is a portMUX-protected memcpy + counter increment,
+        //    negligibly fast compared with Serial (< 10 μs or so).
         log_sse_push(msg.buf);
     }
 }
 
 
 // ═══════════════════════════════════════════════════════════
-//  초기화
+//  Initialisation
 // ═══════════════════════════════════════════════════════════
 //
-// log_init() 호출 전까지 fable_log() 는 Serial 로 직접 출력하는 폴백
-// 경로로 동작합니다 (부팅 배너 등). 이 함수가 성공하면 이후의 모든
-// fable_log 는 비동기 경로로 전환됩니다.
+// Until log_init() is called, fable_log() falls back to printing directly
+// to Serial (boot banner etc.). Once this function succeeds, every
+// subsequent fable_log switches to the asynchronous path.
 void log_init() {
-    // 1) Queue 생성. 메모리 부족이 아니면 사실상 실패하지 않음.
+    // 1) Create the queue. In practice it cannot fail unless memory is short.
     s_log_queue = xQueueCreate(LOG_QUEUE_SIZE, sizeof(LogMsg));
     if (!s_log_queue) {
         DEBUG_SERIAL.println("[LOG] Queue create FAILED");
         return;
     }
 
-    // 2) Consumer Task 를 Core 1 에 고정하여 생성.
+    // 2) Create the consumer task pinned to Core 1.
     BaseType_t ok = xTaskCreatePinnedToCore(
-        log_task_fn,         // 실행 함수
-        "log_task",          // Task 이름 (디버거/vTaskList 에서 보임)
-        LOG_TASK_STACK,      // 스택 크기
-        nullptr,             // arg (사용 안 함)
-        LOG_TASK_PRIO,       // 우선순위 (낮음)
-        &s_log_task,         // 핸들 저장
-        LOG_TASK_CORE);      // 고정할 Core
+        log_task_fn,         // function to run
+        "log_task",          // task name (shown in a debugger / vTaskList)
+        LOG_TASK_STACK,      // stack size
+        nullptr,             // arg (unused)
+        LOG_TASK_PRIO,       // priority (low)
+        &s_log_task,         // where to store the handle
+        LOG_TASK_CORE);      // core to pin to
 
     if (ok != pdPASS) {
         DEBUG_SERIAL.println("[LOG] Task create FAILED");
@@ -148,22 +148,22 @@ void log_init() {
 
 
 // ═══════════════════════════════════════════════════════════
-//  Producer API — 일반 컨텍스트
+//  Producer API — ordinary contexts
 // ═══════════════════════════════════════════════════════════
 //
-// 호출 스레드 :
+// Calling threads:
 //   - Arduino loop()
-//   - BLE 콜백 (스캔 결과, 연결 이벤트)
-//   - WebServer 요청 핸들러
-//   - CLI 명령 처리
+//   - BLE callbacks (scan results, connection events)
+//   - WebServer request handlers
+//   - CLI command handling
 //
-// 처리 흐름 :
-//   1) 폴백 체크 : log_init 전이면 Serial 로 직접 출력
-//   2) vsnprintf 로 포맷팅 (길이 제한 자동 적용)
-//   3) xQueueSend 로 큐에 복사. 가득 차면 2 ms 대기 후 드롭.
+// Flow:
+//   1) fallback check: before log_init, print directly to Serial
+//   2) format with vsnprintf (length limit applied automatically)
+//   3) copy into the queue with xQueueSend. If full, wait 2 ms, then drop.
 void fable_log(const char* fmt, ...) {
-    // ── 폴백 경로 ────────────────────────────────────
-    // log_init() 전에 호출된 경우 (부팅 배너 등).
+    // ── Fallback path ────────────────────────────────────
+    // Called before log_init() (boot banner etc.).
     if (!s_log_queue) {
         va_list ap;
         va_start(ap, fmt);
@@ -172,15 +172,15 @@ void fable_log(const char* fmt, ...) {
         return;
     }
 
-    // ── 정상 경로 — 큐에 복사 후 즉시 리턴 ──────────
+    // ── Normal path — copy into the queue and return at once ──────────
     LogMsg msg;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(msg.buf, sizeof(msg.buf), fmt, ap);   // 포맷 + 길이 제한 동시 처리
+    vsnprintf(msg.buf, sizeof(msg.buf), fmt, ap);   // formats and limits the length in one go
     va_end(ap);
 
-    // xQueueSend 는 값 복사 저장 (LogMsg 구조체 전체 복사).
-    // 실패 = 2 ms 대기 후에도 큐 공간 확보 불가 → 드롭.
+    // xQueueSend stores by value (copies the whole LogMsg struct).
+    // Failure = still no room in the queue after a 2 ms wait → drop.
     if (xQueueSend(s_log_queue, &msg, pdMS_TO_TICKS(LOG_SEND_WAIT_MS)) != pdTRUE) {
         s_dropped++;
     }
@@ -188,28 +188,28 @@ void fable_log(const char* fmt, ...) {
 
 
 // ═══════════════════════════════════════════════════════════
-//  Producer API — ISR 전용
+//  Producer API — ISR only
 // ═══════════════════════════════════════════════════════════
 //
-// ISR 안에서 호출할 수 있는 버전.
+// A version that may be called inside an ISR.
 //
-// [ISR 에서 절대 하면 안 되는 것들]
-//   - 블로킹 (delay, 뮤텍스 대기 등)
-//   - 힙 할당 (malloc, new)
-//   - Serial.print 같은 하드웨어 대기
+// [Things an ISR must never do]
+//   - block (delay, waiting on a mutex etc.)
+//   - allocate heap (malloc, new)
+//   - wait on hardware such as Serial.print
 //
-// 이 함수는 모두 피합니다:
-//   - 대기 = 0 (큐 가득 차면 즉시 드롭)
-//   - vsnprintf 는 스택 버퍼만 사용
-//   - xQueueSendFromISR 은 ISR 안전 API
+// This function avoids all of them:
+//   - wait = 0 (drops at once if the queue is full)
+//   - vsnprintf uses only a stack buffer
+//   - xQueueSendFromISR is the ISR-safe API
 //
-// [IRAM_ATTR 이 이 함수에 왜 필요 없나]
-//   함수 본체가 Flash 에 있어도 호출 자체는 OK.
-//   이 함수를 *호출하는* ISR 콜백 (예: Ticker 핸들러) 에 IRAM_ATTR 가
-//   붙어 있으면 됩니다. Flash 캐시 미스로 느려지는 문제는 호출 주체 쪽
-//   속성으로 해결되기 때문.
+// [Why this function does not need IRAM_ATTR]
+//   The call is fine even if the function body is in flash.
+//   What matters is that the ISR callback that *calls* it (e.g. a Ticker
+//   handler) has IRAM_ATTR, because slowdowns from flash-cache misses are
+//   solved by the caller's attribute.
 void fable_log_isr(const char* fmt, ...) {
-    if (!s_log_queue) return;   // ISR 에서는 폴백 없음 (Serial 금지)
+    if (!s_log_queue) return;   // no fallback in an ISR (Serial forbidden)
 
     LogMsg msg;
     va_list ap;
@@ -217,20 +217,20 @@ void fable_log_isr(const char* fmt, ...) {
     vsnprintf(msg.buf, sizeof(msg.buf), fmt, ap);
     va_end(ap);
 
-    // hi_prio_woken : 이 송신으로 더 높은 우선순위 Task 가 대기 해제된 경우
-    // true 로 세팅됨 → ISR 탈출 시 즉시 context switch 를 트리거해야 함.
+    // hi_prio_woken: set to true if this send unblocked a higher-priority
+    // task → a context switch must be triggered on leaving the ISR.
     BaseType_t hi_prio_woken = pdFALSE;
     if (xQueueSendFromISR(s_log_queue, &msg, &hi_prio_woken) != pdTRUE) {
         s_dropped++;
     }
 
-    // FreeRTOS 관례 — yield 호출로 context switch 촉진.
+    // FreeRTOS convention — a yield to prompt the context switch.
     if (hi_prio_woken) portYIELD_FROM_ISR();
 }
 
 
 // ═══════════════════════════════════════════════════════════
-//  모니터링 API
+//  Monitoring API
 // ═══════════════════════════════════════════════════════════
 uint32_t log_queue_waiting() {
     if (!s_log_queue) return 0;
