@@ -8,7 +8,7 @@ FABLE KEY uses an ESP32-S3 to recognize a paired iPhone or Apple Watch nearby an
 
 ## Companion guide and source code
 
-The companion guide, *Build a Proximity Door Lock with ESP32* (DIY Smart Home with ESP32, Book 1), is published as an e-book on December 24, 2026. [Pre-order it on Apple Books](https://books.apple.com/us/book/id6848896706); Amazon Kindle and Google Play Books editions are coming soon. It covers Bluetooth address resolution, RSSI learning, relay control and installation. See **Appendix F** for Apple Watch pairing.
+The companion guide, *Build a Proximity Door Lock with ESP32* (DIY Smart Home with ESP32, Book 1), is available now as an e-book. [Buy it on Apple Books](https://books.apple.com/us/book/id6848896706); Amazon Kindle and Google Play Books editions are coming soon. It covers Bluetooth address resolution, RSSI learning, relay control and installation. See **Appendix F** for Apple Watch pairing.
 
 | Guide topic | Where to look in the firmware |
 | --- | --- |
